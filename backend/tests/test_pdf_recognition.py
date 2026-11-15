@@ -7,6 +7,9 @@ from unittest.mock import Mock
 from PIL import Image
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from uuid import uuid4
 
 from pypdf import PdfWriter
 from sqlalchemy.orm import Session
@@ -73,6 +76,43 @@ class PdfRecognitionTests(unittest.TestCase):
                 params={'unit_id': self.unit['id'], 'recognize': True}, headers={'x-user-id': str(self.peer.id)})
         self.assertEqual(response.status_code, 404)
         worker.assert_not_called()
+
+    def test_recognition_reports_live_progress_only_to_its_owner(self):
+        started, finish = Event(), Event()
+        progress_id = str(uuid4())
+        def worker(path, pages, progress):
+            progress('model')
+            progress('page', pages[0])
+            progress('page_done', pages[0])
+            progress('page', pages[1])
+            started.set()
+            if not finish.wait(10): raise RuntimeError('test timed out')
+            progress('page_done', pages[1])
+            return {str(pages[0]): FIRST, str(pages[1]): SECOND}
+        with patch.object(pdf_recognition, 'recognize_pdf_pages', side_effect=worker), ThreadPoolExecutor() as pool:
+            future = pool.submit(self.client.get, f'/api/study-sources/{self.source.id}/unit',
+                params={'unit_id': self.unit['id'], 'recognize': True, 'progress_id': progress_id})
+            try:
+                self.assertTrue(started.wait(10))
+                url = f'/api/study-sources/recognition-progress/{progress_id}'
+                state = self.client.get(url)
+                self.assertEqual(state.status_code, 200, state.text)
+                self.assertEqual(state.json(), dict(stage='page', completed=1, total=2, page=2))
+                self.assertEqual(self.client.get(url, headers={'x-user-id': str(self.peer.id)}).status_code, 404)
+            finally:
+                finish.set()
+            result = future.result(timeout=10)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.client.get(url).json(), dict(stage='done', completed=2, total=2, page=None))
+
+    def test_recognition_failure_is_reported(self):
+        progress_id = str(uuid4())
+        with patch.object(pdf_recognition, 'recognize_pdf_pages', side_effect=ValueError('failed')):
+            response = self.client.get(f'/api/study-sources/{self.source.id}/unit',
+                params={'unit_id': self.unit['id'], 'recognize': True, 'progress_id': progress_id})
+        self.assertEqual(response.status_code, 422)
+        state = self.client.get(f'/api/study-sources/recognition-progress/{progress_id}')
+        self.assertEqual(state.json()['stage'], 'failed')
 
     def test_native_question_anchors_restore_missing_numbers_and_keep_formula_with_its_question(self):
         def block(text, y, kind='text', x=20):

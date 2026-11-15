@@ -52,7 +52,15 @@
       </article>
     </section>
   </section>
-  <p v-else-if="busy" role="status">正在读取并识别原题与公式，首次加载需要下载本机模型，完成后会自动缓存…</p>
+  <section v-else-if="busy" class="recognition-wait" role="status" aria-live="polite">
+    <div class="recognition-heading"><strong>正在准备原题与公式</strong><span>{{ recognitionPercent }}%</span></div>
+    <el-progress :percentage="recognitionPercent" :show-text="false" :stroke-width="8" />
+    <p>{{ recognitionMessage }}</p>
+    <div class="recognition-activity" aria-hidden="true"><span /></div>
+    <small v-if="recognitionProgress?.total">已完成 {{ recognitionProgress.completed }} / {{ recognitionProgress.total }} 页 · 百分比按已完成页数计算，单页识别期间会暂时不变。</small>
+    <small v-else>正在读取来源，请稍候。</small>
+    <small class="recognition-elapsed">已等待 {{ recognitionElapsed }} 秒</small>
+  </section>
   <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
 </template>
 
@@ -72,9 +80,26 @@ const showSteps = ref(false), showAnswer = ref(false), saving = ref(false)
 const asking = ref(''), aiError = ref(''), historyLoading = ref(false), historyError = ref('')
 const answers = ref([]), selectedId = ref(null)
 const modelProgress = ref(null)
+const recognitionProgress = ref(null)
+const recognitionElapsed = ref(0)
+const recognitionPercent = computed(() => {
+  const p = recognitionProgress.value
+  return p?.total ? Math.min(100, Math.round(100 * p.completed / p.total)) : 0
+})
+const recognitionMessage = computed(() => {
+  const p = recognitionProgress.value
+  if (p?.stage === 'waiting') return '正在等待本机识别资源，其他识别完成后会继续。'
+  if (p?.stage === 'model') return '正在准备本机识别模型，首次使用可能需要较长时间。'
+  if (p?.stage === 'page') return `正在识别第 ${p.page} 页的文字与公式，请稍候。`
+  if (p?.stage === 'page_done') return '本页识别完成，正在处理后续内容。'
+  if (p?.stage === 'saving' || p?.stage === 'done') return '识别完成，正在保存并整理原题。'
+  if (p?.stage === 'failed') return '识别未完成，正在获取错误信息。'
+  return '正在检查原题与识别缓存。'
+})
 const selectedAnswer = computed(() => answers.value.find(answer => answer.id === selectedId.value))
 const helpDisabled = computed(() => !!asking.value || historyLoading.value || !!historyError.value)
 let sequence = 0
+let recognitionAbort, recognitionClock
 
 const kindLabel = kind => kind === 'hint' ? '解题提示' : '参考解答'
 const latest = kind => answers.value.findLast(answer => answer.kind === kind && answer.current_input !== false)
@@ -117,12 +142,19 @@ async function restore() {
 
 watch(() => props.unit.id, async () => {
   const seq = ++sequence
+  recognitionAbort?.abort()
+  clearInterval(recognitionClock)
+  recognitionAbort = new AbortController()
+  recognitionProgress.value = null
+  recognitionElapsed.value = 0
+  const started = Date.now()
+  const clock = recognitionClock = setInterval(() => { if (seq === sequence) recognitionElapsed.value = Math.floor((Date.now() - started) / 1000) }, 1000)
   data.value = null; busy.value = true; error.value = ''
   showSteps.value = false; showAnswer.value = false; asking.value = ''; aiError.value = ''
   modelProgress.value = null
   answers.value = []; selectedId.value = null; historyError.value = ''; historyLoading.value = false
   try {
-    const result = await sourceApi.unit(props.unit)
+    const result = await sourceApi.unit(props.unit, progress => { if (seq === sequence) recognitionProgress.value = progress }, recognitionAbort.signal)
     if (seq !== sequence) return
     data.value = result
     busy.value = false
@@ -130,6 +162,7 @@ watch(() => props.unit.id, async () => {
   } catch (e) {
     if (seq === sequence) error.value = errorMessage(e)
   } finally {
+    clearInterval(clock)
     if (seq === sequence) busy.value = false
   }
 }, { immediate: true })
@@ -173,11 +206,21 @@ async function ask(kind, regenerate = false) {
     }
   } finally { if (seq === sequence) asking.value = '' }
 }
-onBeforeUnmount(() => { sequence++ })
+onBeforeUnmount(() => { sequence++; recognitionAbort?.abort(); clearInterval(recognitionClock) })
 </script>
 
 <style scoped>
 .source-study { min-width:0; }
+.recognition-wait { margin:20px 0; padding:22px; border:1px solid var(--line); border-radius:8px; background:var(--bg-page); }
+.recognition-heading { display:flex; align-items:baseline; justify-content:space-between; gap:16px; margin-bottom:14px; color:var(--ink-1); }
+.recognition-heading span { color:var(--coral-deep); font-size:22px; font-weight:700; font-variant-numeric:tabular-nums; }
+.recognition-wait p { margin:14px 0 6px; color:var(--ink-2); font-size:14px; line-height:1.7; }
+.recognition-wait small { color:var(--ink-3); font-size:12px; line-height:1.7; }
+.recognition-elapsed { display:block; margin-top:4px; }
+.recognition-activity { width:100%; height:3px; margin:0 0 10px; overflow:hidden; background:var(--line); border-radius:3px; }
+.recognition-activity span { display:block; width:25%; height:100%; background:var(--coral); animation:recognition-sweep 1.6s ease-in-out infinite alternate; }
+@keyframes recognition-sweep { from { transform:translateX(0); } to { transform:translateX(300%); } }
+@media (prefers-reduced-motion:reduce) { .recognition-activity span { animation:none; } }
 .source-study h3 { margin:0 0 8px; }
 .note { color:var(--ink-3); font-size:12px; line-height:1.8; }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.9; padding:16px; background:var(--bg-page); }

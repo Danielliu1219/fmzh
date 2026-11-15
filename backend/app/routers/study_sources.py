@@ -2,6 +2,9 @@
 import io
 import json
 from pathlib import Path
+from threading import Lock
+from time import monotonic
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -22,6 +25,20 @@ from ..utils.security import get_current_user
 
 router = APIRouter()
 PRIVATE = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}
+_progress_lock = Lock()
+_recognition_progress = {}
+
+
+def update_recognition_progress(owner, progress_id, **values):
+    """仅保存短暂的页数和阶段，不保存题目内容。"""
+    with _progress_lock:
+        now = monotonic()
+        for key, value in list(_recognition_progress.items()):
+            if now - value['updated'] > 1200:
+                del _recognition_progress[key]
+        key = (owner, progress_id)
+        entry = _recognition_progress.setdefault(key, {})
+        entry.update(values, updated=now)
 
 
 def own_material(db, user, material_id):
@@ -55,12 +72,35 @@ def sources(exam_id: int, analysis_id: int | None = None, user: User = Depends(g
 
 @router.get('/{material_id}/unit')
 def detail(material_id: int, unit_id: str = Query(max_length=160), recognize: bool = False,
+           progress_id: UUID | None = None,
            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     material = own_material(db, user, material_id)
     unit = checked_unit(material, unit_id)
     if recognize:
-        unit = prepare_source(db, user, material, unit)
+        if progress_id:
+            owner = user.id
+            update_recognition_progress(owner, progress_id, stage='checking', completed=0, total=len(unit['pages']), page=None)
+            def report(stage, completed, total, page):
+                update_recognition_progress(owner, progress_id, stage=stage, completed=completed, total=total, page=page)
+            try:
+                unit = prepare_source(db, user, material, unit, progress=report)
+                update_recognition_progress(owner, progress_id, stage='done')
+            except Exception:
+                update_recognition_progress(owner, progress_id, stage='failed')
+                raise
+        else:
+            unit = prepare_source(db, user, material, unit)
     return unit_detail(unit)
+
+
+@router.get('/recognition-progress/{progress_id}')
+def recognition_progress(progress_id: UUID, response: Response, user: User = Depends(get_current_user)):
+    response.headers.update(PRIVATE)
+    with _progress_lock:
+        entry = _recognition_progress.get((user.id, progress_id))
+        if not entry or monotonic() - entry['updated'] > 1200:
+            raise HTTPException(404, '识别进度尚不可用')
+        return {key: entry.get(key) for key in ('stage', 'completed', 'total', 'page')}
 
 
 @router.get('/{material_id}/ai-help')

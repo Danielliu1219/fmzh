@@ -81,13 +81,15 @@ def warm_ocr_engines():
     warm_image_ocr()
 
 
-def recognize_pdf_pages(path, pages):
+def recognize_pdf_pages(path, pages, progress=None):
     """图片只在内存中传给本机OCR；外部网络仅用于首次下载模型权重。"""
     with _recognition_lock:
         import pypdfium2 as pdfium
         output = {}
+        if progress: progress('model')
         engine = ocr_engine()
         for number in pages:
+            if progress: progress('page', number)
             with PDF_RENDER_LOCK, pdfium.PdfDocument(str(path)) as document:
                 if not 1 <= number <= len(document):
                     raise ValueError('原文件没有指定页')
@@ -109,6 +111,7 @@ def recognize_pdf_pages(path, pages):
             if not isinstance(text, str) or not text.strip():
                 raise ValueError('原页没有识别到文字或公式')
             output[str(number)] = text.strip()
+            if progress: progress('page_done', number)
         return output
 
 
@@ -271,7 +274,7 @@ def recognized_unit(material, unit):
         'input_hash': digest, 'recognition': '已在本机按原页重新识别中文和公式，题号及公式仍可对照图片核对。'}
 
 
-def prepare_source(db, user, material, unit):
+def prepare_source(db, user, material, unit, progress=None):
     if material.file_type != 'pdf':
         return recognized_unit(material, unit)
     from ..models.models import Material
@@ -286,6 +289,7 @@ def prepare_source(db, user, material, unit):
         raise HTTPException(404, '原文件不存在，请重新上传')
     # 不在OCR下载/推理期间持有数据库事务或写锁。
     db.rollback()
+    if progress: progress('waiting', 0, len(pages), None)
     with _recognition_lock:
         current = db.get(Material, identity[0], populate_existing=True)
         if (current is None or current.user_id != uid or current.created_at != identity[1]
@@ -293,12 +297,19 @@ def prepare_source(db, user, material, unit):
             raise HTTPException(409, '资料已删除或替换，请刷新来源列表')
         cache = cached_pages(current)
         missing = [number for number in pages if str(number) not in cache]
+        completed = len(pages) - len(missing)
+        if progress: progress('checking', completed, len(pages), None)
         db.rollback()
         if missing:
             try:
-                additions = recognize_pdf_pages(path, missing)
+                def report(stage, number=None):
+                    nonlocal completed
+                    if stage == 'page_done': completed += 1
+                    if progress: progress(stage, completed, len(pages), number)
+                additions = recognize_pdf_pages(path, missing, progress=report) if progress else recognize_pdf_pages(path, missing)
             except Exception as exc:
                 raise HTTPException(422, '本机公式识别未完成，请运行 backend/tools/prepare_ocr.py 检查模型与下载连接后重试') from exc
+            if progress: progress('saving', completed, len(pages), None)
             lock_schedule(db, uid, auth_key=key)
             current = db.get(Material, identity[0], populate_existing=True)
             if (current is None or current.created_at != identity[1] or current.user_id != uid
