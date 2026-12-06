@@ -26,9 +26,13 @@ export const sourceApi = {
       } catch { /* 请求尚未登记或短暂断线，下一次继续读取。 */ }
       if (!stopped && !signal?.aborted) timer = setTimeout(poll, 1000)
     }
-    if (onProgress) poll()
+    const unitRequest = request.get(`/study-sources/${unit.material_id}/unit`, {
+      params: { unit_id: unit.id, recognize: true, progress_id: progressId },
+      timeout: 600000,
+    })
+    if (onProgress) timer = setTimeout(poll, 350)
     try {
-      return await request.get(`/study-sources/${unit.material_id}/unit`,{params:{unit_id:unit.id,recognize:true,progress_id:progressId},timeout:600000})
+      return await unitRequest
     } finally { stopped = true; clearTimeout(timer) }
   },
   aiHelp: (unit) => request.get(`/study-sources/${unit.material_id}/ai-help`,{params:{unit_id:unit.id}}),

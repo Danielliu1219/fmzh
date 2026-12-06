@@ -47,7 +47,7 @@
           {{ form.enabled ? `提醒时间：${dueLabel}` : '此项提醒已关闭' }}
         </p>
         <p class="reminder-help">
-          仅在打开页面或点击刷新时检查；关闭网页期间不会主动推送。通知总开关也需开启。
+          页面保持打开时会自动检查并弹出到期提醒；关闭网页期间不会主动推送。通知总开关也需开启。
         </p>
       </template>
       <el-alert
@@ -142,7 +142,7 @@ async function save() {
       event_time: form.event_time,
       advance_minutes: form.advance_minutes,
     })
-    await store.refresh()
+    await store.refresh(true, { force: true })
     ElMessage.success('提醒设置已保存')
     emit('saved')
     emit('update:modelValue', false)

@@ -60,8 +60,11 @@ const demo = {
   async check() {
     ensureDemo()
     let created = 0
-    if (!prefs.enabled) return { created }
     const now = `${getToday()}T12:00:00+08:00`
+    const nowMs = Date.parse(now)
+    const serverNow = new Date(nowMs).toISOString()
+    if (!prefs.enabled) return { created, next_due_at: null, server_now: serverNow }
+    let nearestFutureMs = null
     for (const [key, rule] of rules) {
       const [kind, id] = key.split(':')
       if (!rule.enabled || !prefs[`${kind}_enabled`]) continue
@@ -77,12 +80,13 @@ const demo = {
       )
         continue
       const data = ruleData(kind, Number(id))
-      const occurrence = `${key}:${data.due_at}`
-      if (
-        Date.parse(data.due_at) > Date.parse(now) ||
-        records.some((n) => n.occurrence === occurrence)
-      )
+      const dueMs = Date.parse(data.due_at)
+      if (dueMs > nowMs) {
+        if (nearestFutureMs === null || dueMs < nearestFutureMs) nearestFutureMs = dueMs
         continue
+      }
+      const occurrence = `${key}:${data.due_at}`
+      if (records.some((n) => n.occurrence === occurrence)) continue
       const label = kind === 'exam' ? '考试' : '复习任务'
       records.unshift({
         id: nextId++,
@@ -92,13 +96,17 @@ const demo = {
         title: `${label}提醒 · ${data.title}`.slice(0, 50),
         content: `${data.title}：${data.event_date} ${data.event_time}。已到你设置的提醒时间，请查看安排。`,
         due_at: data.due_at,
-        created_at: new Date(now).toISOString(),
+        created_at: serverNow,
         is_read: false,
         deleted: false,
       })
       created++
     }
-    return { created }
+    return {
+      created,
+      next_due_at: nearestFutureMs !== null ? new Date(nearestFutureMs).toISOString() : null,
+      server_now: serverNow,
+    }
   },
   async list({ page = 1, page_size = 20, unread_only = false } = {}) {
     ensureDemo()

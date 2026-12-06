@@ -74,6 +74,7 @@ circle {
   align-items: center;
   justify-content: center;
   text-align: center;
+  color: var(--ring-text, inherit);
 }
 strong {
   font: 700 48px/1 var(--font-num);

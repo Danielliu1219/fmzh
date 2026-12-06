@@ -31,22 +31,38 @@
       </div>
       <ul v-if="uploadQueue.length" class="upload-queue" aria-label="待上传资料">
         <li v-for="item in uploadQueue" :key="item.id">
-          <div><span>{{ item.path }}</span><small v-if="item.error" class="upload-file-error">{{ item.error }}</small></div>
-          <el-button link :disabled="uploading" :aria-label="`移除${item.path}`" @click="removeQueuedFile(item.id)">移除</el-button>
+          <div class="queue-item-info">
+            <span class="queue-item-path">{{ item.path }}</span>
+            <span v-if="!item.source_overridden && item.suggested_source !== '其他'" class="queue-suggest-tag">建议</span>
+            <small v-if="item.error" class="upload-file-error">{{ item.error }}</small>
+          </div>
+          <div class="queue-item-controls">
+            <el-select
+              v-model="item.source_type"
+              size="small"
+              class="queue-source-select"
+              :disabled="uploading"
+              :aria-label="`${item.path} 来源类型`"
+              @change="item.source_overridden = true"
+            >
+              <el-option v-for="s in sourceTypes" :key="s" :label="`${s}（${sourceLevelLabel(s)}）`" :value="s" />
+            </el-select>
+            <el-button link :disabled="uploading" :aria-label="`移除${item.path}`" @click="removeQueuedFile(item.id)">移除</el-button>
+          </div>
         </li>
       </ul>
       <p v-if="selectionNotice" class="upload-weight-hint" role="status">{{ selectionNotice }}</p>
       <p v-if="uploading" class="upload-weight-hint" role="status">正在保存 {{ uploadProgress }} / {{ uploadTotal }} 份，成功项会自动清除；解析在后台继续。</p>
       <div class="upload-form">
         <el-input v-model="uploadForm.title" :disabled="uploading || uploadQueue.length > 1" :placeholder="uploadQueue.length > 1 ? '批量资料分别使用原文件名' : '资料标题（默认取文件名）'" maxlength="128" />
-        <el-select v-model="uploadForm.exam_id" :disabled="uploading" placeholder="所属科目（选填）" clearable>
+        <el-select v-model="uploadForm.exam_id" :disabled="uploading" placeholder="所属科目（选填）" clearable @change="examTouched = true" @clear="examTouched = true">
           <el-option v-for="e in exams" :key="e.id" :label="e.subject" :value="e.id" />
         </el-select>
         <el-select
           v-model="uploadForm.source_type"
           :disabled="uploading"
-          placeholder="来源类型"
-          @change="sourceTouched = true"
+          :placeholder="uploadQueue.length > 1 ? '统一来源（覆盖未改项）' : '来源类型'"
+          @change="onGlobalSourceChange"
         >
           <el-option v-for="s in sourceTypes" :key="s" :label="`${s}（${sourceLevelLabel(s)}）`" :value="s" />
         </el-select>
@@ -54,6 +70,15 @@
         <el-button type="primary" :loading="uploading" :disabled="!uploadQueue.length" @click="onUpload">
           上传并解析{{ uploadQueue.length > 1 ? `（${uploadQueue.length}份）` : '' }}
         </el-button>
+      </div>
+      <div v-if="postUploadCta" class="post-upload-cta" role="status">
+        <span>已上传 {{ postUploadCta.count }} 份资料{{ postUploadCta.examSubject ? `（${postUploadCta.examSubject}）` : '' }}，后台解析中。</span>
+        <div class="post-upload-cta-actions">
+          <el-button type="primary" size="small" @click="goToAnalysis">
+            前往 AI 复习分析 ↗
+          </el-button>
+          <el-button link size="small" @click="postUploadCta = null">关闭</el-button>
+        </div>
       </div>
       <p v-if="storageInfo" class="upload-weight-hint">资料容量 {{ (storageInfo.used_bytes/1048576).toFixed(2) }} / {{ (storageInfo.limit_bytes/1048576).toFixed(0) }} MB · 剩余 {{ (storageInfo.remaining_bytes/1048576).toFixed(2) }} MB</p>
       <div v-if="suggestingSource" class="source-suggest">正在识别资料来源…</div>
@@ -145,7 +170,7 @@
       <!-- 资料库视图：同科目的资料聚合归档（用例 3.3） -->
       <div v-if="viewMode === 'library'" v-loading="loading" class="library">
         <el-empty v-if="!groupedMaterials.length" :description="emptyText" />
-        <el-collapse v-else>
+        <el-collapse v-else v-model="libraryOpen">
           <el-collapse-item v-for="g in groupedMaterials" :key="g.key" :name="g.key">
             <template #title>
               <span class="group-title">{{ g.name }}</span>
@@ -426,14 +451,14 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useDialogDraft, usePendingWork, useActionLock, confirmAction } from '../composables/usePendingWork'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { collectionApi, examApi, materialApi } from '../api'
-import { USE_MOCK, mockStudySession } from '../mock/dashboard'
+import { USE_MOCK, getToday, mockStudySession } from '../mock/dashboard'
 import { mockExams, mockMaterials } from '../mock/pages'
 import SourceExcerpt from '../components/SourceExcerpt.vue'
 import StudySourceViewer from '../components/StudySourceViewer.vue'
-import { addUploadFiles, runUploadBatch, uploadBytes, uploadTitle } from '../utils/materialUpload.js'
+import { addUploadFiles, pickDefaultExamId, runUploadBatch, suggestSourceByFilename, uploadBytes, uploadTitle } from '../utils/materialUpload.js'
 const storageInfo=ref(null)
 const parseLabel=row=>row.parse_status==='done'?'解析成功':row.parse_status==='pending'?'正在解析':'解析失败'
 async function retryParse(row){if(USE_MOCK)return;await materialApi.retry(row.id);ElMessage.success('已重新受理解析');load()}
@@ -444,6 +469,7 @@ import QuizFeedback from '../components/QuizFeedback.vue'
 const sourceTypes = ['历年题', '老师重点', '平时作业', '课堂笔记', '教材章节', '实验报告', '练习题', '其他']
 
 const route = useRoute()
+const router = useRouter()
 // 资料权重默认层级（用例 4.2，与 backend/app/services/material_weight.py 保持一致）
 const SOURCE_WEIGHTS = {
   老师重点: 1.0,
@@ -468,30 +494,8 @@ const weightHint = (row) => {
   return `${isDefault ? '来源默认' : '已手动调整'} · ${level}`
 }
 
-// 静态演示模式下的来源建议（真实模式走后端解析正文，更准确）
-const MOCK_SOURCE_RULES = [
-  ['实验报告', ['实验报告', '实验', '报告']],
-  ['老师重点', ['老师重点', '重点', '考点', '提纲', '讲义', '标注']],
-  ['历年题', ['历年', '真题', '考题', '试卷', '试题', '期末考']],
-  ['课堂笔记', ['课堂笔记', '笔记', '听课', '课堂记录']],
-  ['平时作业', ['平时作业', '作业', '课后作业', 'homework']],
-  ['教材章节', ['教材', '课本', '章节', '课件', 'ppt']],
-  ['练习题', ['练习题', '练习', '习题', '题库', '刷题', 'exercise']],
-]
-const suggestSourceLocal = (filename) => {
-  const name = (filename || '').toLowerCase()
-  for (const [type, keywords] of MOCK_SOURCE_RULES) {
-    const hit = keywords.find((k) => name.includes(k.toLowerCase()))
-    if (hit) {
-      return { source_type: type, confidence: 'medium', reason: `文件名含「${hit}」` }
-    }
-  }
-  return {
-    source_type: '其他',
-    confidence: 'low',
-    reason: '未识别到明显的来源特征，默认归为「其他」，可手动选择',
-  }
-}
+// 静态演示模式下直接复用基于文件名的本地规则（真实模式走后端解析正文，更准确）
+const suggestSourceLocal = (filename) => suggestSourceByFilename(filename)
 
 const exams = ref([])
 const materials = ref([])
@@ -509,6 +513,22 @@ const viewMode = ref(route.query.view === 'collection' ? 'collection' : 'library
 const sourceSuggestion = ref(null)
 const suggestingSource = ref(false)
 const sourceTouched = ref(false) // 学生是否手动改过来源类型
+const examTouched = ref(false)
+const postUploadCta = ref(null)
+const libraryOpen = ref([])
+let libraryInitialized = false
+const goToAnalysis = () => {
+  const target = postUploadCta.value?.examId
+    ? { path: '/analysis', query: { exam: postUploadCta.value.examId } }
+    : '/analysis'
+  router.push(target)
+}
+const onGlobalSourceChange = (val) => {
+  sourceTouched.value = true
+  for (const item of uploadQueue.value) {
+    if (!item.source_overridden) item.source_type = val
+  }
+}
 
 const uploadForm = reactive({ title: '', exam_id: null, source_type: '其他', description: '' })
 const filter = reactive({
@@ -623,9 +643,12 @@ const wrongQuestions = computed(() => collections.value.filter((c) => c.item_typ
 const loadExams = async () => {
   if (USE_MOCK) {
     exams.value = structuredClone(mockStudySession.exams)
-    return
+  } else {
+    exams.value = await examApi.list()
   }
-  exams.value = await examApi.list()
+  if (!route.query.exam && uploadForm.exam_id == null && !examTouched.value) {
+    uploadForm.exam_id = pickDefaultExamId(exams.value, getToday())
+  }
 }
 // mock 模式下本地筛选/排序演示数据（演示数据没有解析正文，故全文命中只在真实后端生效）
 const mockFiltered = () => {
@@ -675,6 +698,10 @@ const load = async () => {
       storageInfo.value=await materialApi.storage()
       if(!disposed && materials.value.some(m=>m.parse_status==='pending')) parsePoll=setTimeout(load,1500)
     }
+    if (!libraryInitialized && groupedMaterials.value.length) {
+      libraryOpen.value = [filter.exam_id ? String(filter.exam_id) : groupedMaterials.value[0].key]
+      libraryInitialized = true
+    }
   } finally {
     loading.value = false
   }
@@ -706,8 +733,13 @@ const requestSourceSuggestion = async (rawFile) => {
     if (disposed || version !== sourceRequest) return
     sourceSuggestion.value = suggestion
     // 学生还没手动选过来源时，自动采用系统建议
-    if (suggestion && !sourceTouched.value) {
-      uploadForm.source_type = suggestion.source_type
+    if (suggestion) {
+      if (!sourceTouched.value) uploadForm.source_type = suggestion.source_type
+      const first = uploadQueue.value[0]
+      if (first && first.raw === raw) {
+        first.suggested_source = suggestion.source_type
+        if (!first.source_overridden) first.source_type = suggestion.source_type
+      }
     }
   } catch (e) {
     if (version === sourceRequest) sourceSuggestion.value = null
@@ -752,33 +784,38 @@ const applySuggestion = () => {
   if (!sourceSuggestion.value) return
   uploadForm.source_type = sourceSuggestion.value.source_type
   sourceTouched.value = false
+  if (uploadQueue.value.length === 1) {
+    uploadQueue.value[0].source_type = sourceSuggestion.value.source_type
+    uploadQueue.value[0].source_overridden = false
+  }
 }
 
 const onUpload = async () => {
   if(uploading.value || !uploadQueue.value.length) return
   const snapshot = [...uploadQueue.value], form = { ...uploadForm }
-  const weight = effectiveUploadWeight.value / 100
   clearTimeout(sourceTimer); sourceRequest++; suggestingSource.value = false; sourceSuggestion.value = null
   uploading.value = true
   uploadTotal.value = snapshot.length; uploadProgress.value = 0
   try {
-    const result = await runUploadBatch(snapshot, async raw => {
+    const result = await runUploadBatch(snapshot, async (raw, item) => {
       const title = snapshot.length === 1 ? form.title || uploadTitle(raw) : uploadTitle(raw)
+      const itemSource = item?.source_type || form.source_type
+      const itemWeight = customUploadWeight.value ? (uploadWeightPercent.value / 100) : sourceWeight(itemSource)
       if (USE_MOCK) {
-        const item = { id: Math.max(0, ...mockMaterials.map(m => m.id)) + 1, title,
-          exam_id: form.exam_id, source_type: form.source_type, weight, default_weight: sourceWeight(form.source_type),
+        const created = { id: Math.max(0, ...mockMaterials.map(m => m.id)) + 1, title,
+          exam_id: form.exam_id, source_type: itemSource, weight: itemWeight, default_weight: sourceWeight(itemSource),
           file_type: raw.name.split('.').pop().toLowerCase(), parse_status: 'done', description: form.description,
           tags: '', text_preview: '（静态演示）真实上传后将解析文件正文。' }
-        mockMaterials.unshift(item)
-        return item
+        mockMaterials.unshift(created)
+        return created
       }
       const formData = new FormData()
       formData.append('file', raw)
       formData.append('title', title)
       if (form.exam_id) formData.append('exam_id', form.exam_id)
-      formData.append('source_type', form.source_type)
+      formData.append('source_type', itemSource)
       formData.append('description', form.description)
-      formData.append('weight', weight)
+      formData.append('weight', itemWeight)
       return await materialApi.upload(formData)
     }, (item, error) => {
       uploadProgress.value++
@@ -791,11 +828,22 @@ const onUpload = async () => {
     })
     if (result.succeeded.length) {
       ElMessage.success(`已保存 ${result.succeeded.length} 份资料，解析进度见资料列表；可对本批资料统一设置权重`)
+      const uploadedExamId = form.exam_id || result.succeeded[0]?.exam_id || null
+      postUploadCta.value = {
+        count: result.succeeded.length,
+        examId: uploadedExamId,
+        examSubject: uploadedExamId ? examName(uploadedExamId) : '',
+      }
     }
     if (uploadQueue.value.length) ElMessage.warning(`还有 ${uploadQueue.value.length} 份未上传，已留在暂存区`)
     else { uploadForm.title = ''; uploadForm.description = ''; sourceTouched.value = false }
     await load()
-    if (result.succeeded.length) await selectMaterialIds(result.succeeded.map(item => item.id))
+    if (result.succeeded.length) {
+      const uploadedKeys = [...new Set(result.succeeded.map((m) => (m.exam_id ? String(m.exam_id) : 'none')))]
+      libraryOpen.value = [...new Set([...libraryOpen.value, ...uploadedKeys])]
+      libraryInitialized = true
+      await selectMaterialIds(result.succeeded.map(item => item.id))
+    }
   } finally {
     uploading.value = false
   }
@@ -1169,9 +1217,14 @@ watch(() => route.query.exam, value => {
 }
 .upload-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 12px; font-size: 13px; color: var(--text-low); }
 .upload-queue { max-height: 240px; overflow: auto; list-style: none; padding: 0; margin: 12px 0; }
-.upload-queue li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
-.upload-queue li > div { min-width: 0; overflow-wrap: anywhere; }
+.upload-queue li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.queue-item-info { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+.queue-suggest-tag { margin-left: 6px; padding: 1px 5px; font-size: 10px; color: var(--coral-deep); background: var(--coral-soft); border-radius: 3px; }
+.queue-item-controls { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.queue-source-select { width: 150px; }
 .upload-file-error { display: block; color: var(--coral-deep); margin-top: 4px; }
+.post-upload-cta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 12px; padding: 10px 14px; background: var(--coral-soft); border-left: 3px solid var(--coral); border-radius: 6px; font-size: 13px; color: var(--ink-1); }
+.post-upload-cta-actions { display: inline-flex; align-items: center; gap: 8px; }
 .upload-batch-weight { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; }
 .upload-batch-weight .el-slider { width: min(480px, 100%); margin: 0; }
 .source-rules { margin-top: 12px; font-size: 12px; line-height: 1.8; color: var(--text-low); }

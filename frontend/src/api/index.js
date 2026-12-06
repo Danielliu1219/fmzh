@@ -64,10 +64,10 @@ export const aiApi = {
   evidence: (examId, data) => request.post(`/ai/analyses/${examId}/evidence`, data),
   mastery: (examId) => request.get(`/ai/analyses/${examId}/mastery`),
   limits: () => request.get('/ai/limits'),
-  profile: (data, onProgress) => modelJob('profile', data, onProgress),
+  profile: (data, onProgress, options) => modelJob('profile', data, onProgress, options),
   completeProfile: (data) => request.post('/ai/profile/complete', data),
-  savedProfile: (examId) => request.get(`/ai/profile/${examId}`, { quietNotFound: true }),
-  analyze: (examId, onProgress) => modelJob('analysis', { exam_id: examId }, onProgress),
+  savedProfile: (examId) => request.get(`/ai/profile/${examId}`, { params: { allow_empty: true }, quietNotFound: true }),
+  analyze: (examId, onProgress, options) => modelJob('analysis', { exam_id: examId }, onProgress, options),
   // 思维导图与记忆卡片（用例 4.4）
   mindmap: (examId) => request.get(`/ai/analyses/${examId}/mindmap`),
   // 动态调整计划与权重（用例 4.12）
@@ -79,8 +79,8 @@ export const aiApi = {
   createQaConversation: (examId) =>
     request.post('/ai/qa/conversations', { exam_id: examId }),
   qaConversation: (id) => request.get(`/ai/qa/conversations/${id}`),
-  askQa: (id, content, source={}, onProgress) => modelJob('qa', { conversation_id:id,content,...source }, onProgress),
-  latestAnalysis: (examId) => request.get(`/ai/analyses/${examId}`, { quietNotFound: true }),
+  askQa: (id, content, source={}, onProgress, options) => modelJob('qa', { conversation_id:id,content,...source }, onProgress, options),
+  latestAnalysis: (examId) => request.get(`/ai/analyses/${examId}`, { params: { allow_empty: true }, quietNotFound: true }),
 }
 
 export const quizApi = {
@@ -158,9 +158,9 @@ export const studyApi = {
 }
 
 export const notificationApi = {
-  check: () => request.post('/notifications/check'),
-  list: (params) => request.get('/notifications', { params }),
-  preferences: () => request.get('/notifications/preferences'),
+  check: (config) => request.post('/notifications/check', null, config),
+  list: (params, config) => request.get('/notifications', { params, ...config }),
+  preferences: (config) => request.get('/notifications/preferences', config),
   savePreferences: (data) => request.put('/notifications/preferences', data),
   reminder: (kind, id) => request.get(`/notifications/reminders/${kind}/${id}`),
   saveReminder: (kind, id, data) => request.put(`/notifications/reminders/${kind}/${id}`, data),

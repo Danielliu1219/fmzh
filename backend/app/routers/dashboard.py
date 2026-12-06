@@ -28,7 +28,7 @@ from ..services.focus_history import archived_subjects, counted_sessions
 from ..services.task_statistics import window as task_window
 from ..services.llm_client import LLMError, chat_json, retry_once
 from ..utils.security import get_current_user
-from ..services.model_usage import metered
+from ..services.model_usage import metered, reserve_call
 
 router = APIRouter()
 
@@ -229,6 +229,7 @@ def weekly_report(
     if metrics:
         try:
             if settings.LLM_MOCK:
+                reserve_call()
                 ai = prompts.mock_generate_weekly_report(metrics)
             else:
                 ai = retry_once(chat_json,

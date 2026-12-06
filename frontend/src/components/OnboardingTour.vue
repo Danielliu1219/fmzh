@@ -1,13 +1,42 @@
 <template>
+  <aside
+    v-if="modelValue && mode === 'compact'"
+    class="onboarding-card"
+    role="region"
+    aria-label="新手引导"
+  >
+    <header class="onboarding-card-head">
+      <p class="onboarding-kicker">快速上手 · 3 步开启备考</p>
+      <button
+        type="button"
+        class="onboarding-card-close"
+        aria-label="关闭引导"
+        @click="close"
+      >
+        ×
+      </button>
+    </header>
+    <ol class="onboarding-card-steps">
+      <li>在「课程管理」录入考试日期</li>
+      <li>上传复习资料并生成 AI 复习分析</li>
+      <li>在首页查看今日重点、专注与打卡</li>
+    </ol>
+    <div class="onboarding-card-actions">
+      <el-button size="small" @click="close">知道了</el-button>
+      <el-button type="primary" size="small" @click="$emit('start-tour')">查看分步引导</el-button>
+    </div>
+  </aside>
+
   <el-tour
-    :model-value="modelValue"
+    v-else
+    :model-value="modelValue && mode === 'tour'"
     :current="current"
     class="onboarding-tour"
-    :role="modelValue ? 'dialog' : undefined"
-    :aria-modal="modelValue ? 'true' : undefined"
-    :aria-label="modelValue ? '新手教程' : undefined"
+    :role="modelValue && mode === 'tour' ? 'dialog' : undefined"
+    :aria-modal="modelValue && mode === 'tour' ? 'true' : undefined"
+    :aria-label="modelValue && mode === 'tour' ? '新手教程' : undefined"
     :class="{ 'is-moving': moving }"
-    :mask="{ color: 'rgba(8, 19, 16, 0.72)' }"
+    :mask="{ color: 'rgba(8, 19, 16, 0.35)' }"
     :gap="{ offset: 8, radius: 8 }"
     :target-area-clickable="false"
     :show-close="true"
@@ -53,25 +82,15 @@
 <script setup>
 import { onBeforeUnmount, ref, watch } from 'vue'
 
-const props = defineProps({ modelValue: Boolean })
-const emit = defineEmits(['update:modelValue', 'closed'])
-const current = ref(0),
-  moving = ref(false)
+const props = defineProps({
+  modelValue: Boolean,
+  mode: { type: String, default: 'compact' },
+})
+const emit = defineEmits(['update:modelValue', 'closed', 'start-tour'])
+const current = ref(0)
+const moving = ref(false)
 let moveVersion = 0
-let restoreBackground = null
-function blockBackgroundScroll(event) {
-  const card = event.target.closest?.('.el-tour__content')
-  if (!card || card.scrollHeight <= card.clientHeight) event.preventDefault()
-}
-function blockPageKeys(event) {
-  if (
-    ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(
-      event.key,
-    ) ||
-    (event.key === ' ' && !event.target.closest?.('button'))
-  )
-    blockBackgroundScroll(event)
-}
+
 const visibleTarget =
   (...names) =>
   () =>
@@ -131,7 +150,7 @@ const steps = [
     label: '准备好了，开始你的第一天',
     target: visibleTarget('notifications'),
     description:
-      '点铃铛打开通知中心，为考试或任务设置提醒时间。打开或刷新页面时检查到期提醒。以后想再看教程，首页最下方就有入口。',
+      '点铃铛打开通知中心，为考试或任务设置提醒时间。页面打开期间会自动检查并弹出到期提醒。以后想再看教程，首页最下方就有入口。',
   },
 ]
 
@@ -143,7 +162,7 @@ function close() {
 }
 
 async function moveTo(index) {
-  if (moving.value || !props.modelValue) return
+  if (moving.value || !props.modelValue || props.mode !== 'tour') return
   const version = ++moveVersion
   const target = steps[index]?.target?.()
   if (target && !target.closest('.header')) {
@@ -169,8 +188,8 @@ async function moveTo(index) {
 function waitForScroll(version) {
   return new Promise((resolve) => {
     const start = performance.now()
-    let previous = scrollY,
-      stable = 0
+    let previous = scrollY
+    let stable = 0
     function frame() {
       stable = Math.abs(scrollY - previous) < 1 ? stable + 1 : 0
       previous = scrollY
@@ -187,44 +206,72 @@ function waitForScroll(version) {
 }
 
 watch(
-  () => props.modelValue,
-  (open) => {
+  () => [props.modelValue, props.mode],
+  ([open, mode]) => {
     moveVersion++
     moving.value = false
-    if (open) {
+    if (open && mode === 'tour') {
       current.value = 0
-      const background = document.querySelector('.layout')
-      const oldInert = background?.hasAttribute('inert') || false
-      if (background) background.setAttribute('inert', '')
-      document.addEventListener('wheel', blockBackgroundScroll, {
-        passive: false,
-        capture: true,
-      })
-      document.addEventListener('touchmove', blockBackgroundScroll, {
-        passive: false,
-        capture: true,
-      })
-      document.addEventListener('keydown', blockPageKeys, true)
-      restoreBackground = () => {
-        if (background) background.toggleAttribute('inert', oldInert)
-        document.removeEventListener('wheel', blockBackgroundScroll, true)
-        document.removeEventListener('touchmove', blockBackgroundScroll, true)
-        document.removeEventListener('keydown', blockPageKeys, true)
-      }
-    } else {
-      restoreBackground?.()
-      restoreBackground = null
     }
   },
   { immediate: true },
 )
+
 onBeforeUnmount(() => {
   moveVersion++
-  restoreBackground?.()
 })
 </script>
 
 <style>
+.onboarding-card {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 25;
+  width: min(340px, calc(100vw - 32px));
+  background: var(--bg-card);
+  color: var(--ink-1);
+  border: 1.5px solid var(--ink-1);
+  border-radius: 12px;
+  box-shadow: var(--shadow-ink, 5px 5px 0 rgba(8, 19, 16, 0.22));
+  padding: 16px 18px;
+}
+.onboarding-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.onboarding-card-head .onboarding-kicker {
+  margin-bottom: 0;
+}
+.onboarding-card-close {
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.onboarding-card-close:hover {
+  background: var(--bg-soft);
+  color: var(--ink-1);
+}
+.onboarding-card-steps {
+  margin: 0 0 14px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.85;
+  color: var(--ink-2);
+}
+.onboarding-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .onboarding-tour .el-tour__content {
   --el-tour-padding-primary: 24px;
   background: var(--bg-card);

@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addUploadFiles, MAX_MATERIAL_BYTES, runUploadBatch, uploadBytes, uploadTitle } from '../src/utils/materialUpload.js'
+import {
+  addUploadFiles,
+  MAX_MATERIAL_BYTES,
+  pickDefaultExamId,
+  runUploadBatch,
+  suggestSourceByFilename,
+  uploadBytes,
+  uploadTitle,
+} from '../src/utils/materialUpload.js'
 
 const file = (name, size = 100, path = name) => ({ name, size, webkitRelativePath: path, lastModified: 42 })
 
@@ -42,4 +50,48 @@ test('登录失效时停止队列，未上传项保留；批量标题分别使�
   assert.equal(calls, 1)
   assert.equal(queue.length, 2)
   assert.equal(uploadTitle(file('期末试题.pdf')), '期末试题')
+})
+
+test('pickDefaultExamId 优先选最近一场未结束考试，全部过期回退首项，空列表返回 null', () => {
+  assert.equal(pickDefaultExamId([], '2026-12-02'), null)
+  const exams = [
+    { id: 1, exam_date: '2026-12-01', exam_time: '09:00' },
+    { id: 2, exam_date: '2026-12-10', exam_time: '14:00' },
+    { id: 3, exam_date: '2026-12-05', exam_time: '14:00' },
+    { id: 4, exam_date: '2026-12-05', exam_time: '09:00' },
+  ]
+  assert.equal(pickDefaultExamId(exams, '2026-12-02'), 4)
+  assert.equal(
+    pickDefaultExamId([{ id: 9, exam_date: '2026-11-01' }], '2026-12-02'),
+    9,
+  )
+})
+
+test('批量上传队列支持按文件名建议来源与逐文件覆写', async () => {
+  assert.equal(suggestSourceByFilename('2024期末真题试卷.pdf').source_type, '历年题')
+  assert.equal(suggestSourceByFilename('老师划重点考点提纲.docx').source_type, '老师重点')
+  assert.equal(suggestSourceByFilename('第3章课堂笔记.txt').source_type, '课堂笔记')
+  assert.equal(suggestSourceByFilename('实验报告1.pdf').source_type, '实验报告')
+  assert.equal(suggestSourceByFilename('课后作业.pdf').source_type, '平时作业')
+  assert.equal(suggestSourceByFilename('教材课件.pptx').source_type, '教材章节')
+  assert.equal(suggestSourceByFilename('刷题题库.pdf').source_type, '练习题')
+  assert.equal(suggestSourceByFilename('未命名文件.txt').source_type, '其他')
+
+  const { accepted } = addUploadFiles([], [
+    file('2024真题.pdf'),
+    file('随机资料.txt'),
+  ])
+  assert.equal(accepted[0].source_type, '历年题')
+  assert.equal(accepted[1].source_type, '其他')
+  accepted[1].source_type = '课堂笔记'
+  accepted[1].source_overridden = true
+  const received = []
+  await runUploadBatch(accepted, async (raw, item) => {
+    received.push({ name: raw.name, source_type: item.source_type })
+    return { id: received.length }
+  })
+  assert.deepEqual(received, [
+    { name: '2024真题.pdf', source_type: '历年题' },
+    { name: '随机资料.txt', source_type: '课堂笔记' },
+  ])
 })

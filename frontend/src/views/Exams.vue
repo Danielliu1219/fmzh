@@ -32,7 +32,7 @@
             v-model="filter.subject"
             placeholder="按科目筛选，如：数学"
             clearable
-            style="width: 200px"
+            class="filter-subject"
             @keyup.enter="load"
             @clear="load"
           />
@@ -43,7 +43,7 @@
             range-separator="至"
             start-placeholder="考试日期从"
             end-placeholder="到"
-            style="width: 260px"
+            class="filter-range"
             @change="load"
           />
           <el-button @click="load">
@@ -54,7 +54,7 @@
       </el-card>
 
       <el-card shadow="never">
-        <el-table ref="examTable" :data="filteredExams" row-key="id" highlight-current-row v-loading="loading" empty-text="还没有课程，点右上角添加">
+        <el-table v-if="!isMobile" ref="examTable" :data="filteredExams" row-key="id" highlight-current-row v-loading="loading" empty-text="还没有课程，点右上角添加">
           <el-table-column type="expand">
             <template #default="{ row }">
               <div class="task-panel">
@@ -98,12 +98,14 @@
                   </el-table-column>
                   <el-table-column label="操作" width="240">
                     <template #default="{ row: t }">
-                      <el-button v-if="!t.is_done" link type="success" size="small" @click="onCheckin(t)">打卡</el-button>
-                      <el-button v-else link size="small" @click="onUncheckin(t)">撤销</el-button>
-                      <el-button link type="primary" size="small" @click="openTaskDialog(t, row)">编辑</el-button>
-                      <el-button link type="primary" size="small" @click="openReminder('task', t.id)">提醒</el-button>
-                      <el-button link type="danger" size="small" @click="onDeleteTask(t)">删除</el-button>
-                      <el-button v-if="t.repeat_group_id" link type="danger" size="small" @click="onDeleteTaskSeries(t)">删除后续重复项</el-button>
+                      <div class="table-actions task-actions">
+                        <el-button v-if="!t.is_done" link type="success" size="small" @click="onCheckin(t)">打卡</el-button>
+                        <el-button v-else link size="small" @click="onUncheckin(t)">撤销</el-button>
+                        <el-button link type="primary" size="small" @click="openTaskDialog(t, row)">编辑</el-button>
+                        <el-button link type="primary" size="small" @click="openReminder('task', t.id)">提醒</el-button>
+                        <el-button link type="danger" size="small" @click="onDeleteTask(t)">删除</el-button>
+                        <el-button v-if="t.repeat_group_id" link type="danger" size="small" @click="onDeleteTaskSeries(t)">删除后续重复项</el-button>
+                      </div>
                     </template>
                   </el-table-column>
                 </el-table>
@@ -126,17 +128,94 @@
           <el-table-column prop="note" label="备注" min-width="120">
             <template #default="{ row }">{{ row.note || '-' }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="350" fixed="right">
+          <el-table-column label="操作" width="200" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" @click="openPlanDialog(row)" title="按考试日期倒推生成复习计划">倒推计划</el-button>
-              <el-button link type="primary" @click="reviewExam = row">考前回顾</el-button>
-              <el-button link type="primary" @click="onPickIcs(row)" title="把课表/日历 ICS 导入为本科目任务">导入 ICS</el-button>
-              <el-button link @click="openDialog(row)">编辑</el-button>
-              <el-button link type="primary" @click="openReminder('exam', row.id)">提醒</el-button>
-              <el-button link type="danger" @click="onDelete(row)">删除</el-button>
+              <div class="table-actions">
+                <el-button link type="primary" @click="openPlanDialog(row)" title="按考试日期倒推生成复习计划">倒推计划</el-button>
+                <el-button link @click="openDialog(row)">编辑</el-button>
+                <el-dropdown trigger="click" @command="(cmd) => onExamCommand(cmd, row)">
+                  <el-button link type="primary" class="more-action-btn">更多<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="review">考前回顾</el-dropdown-item>
+                      <el-dropdown-item command="ics">导入 ICS</el-dropdown-item>
+                      <el-dropdown-item command="reminder">提醒</el-dropdown-item>
+                      <el-dropdown-item command="delete" divided><span class="danger-item">删除</span></el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </div>
             </template>
           </el-table-column>
         </el-table>
+        <div v-else class="exam-mobile-list" v-loading="loading">
+          <el-empty v-if="!filteredExams.length" description="还没有课程，点右上角添加" />
+          <article v-for="row in filteredExams" :key="row.id" class="exam-mobile-card">
+            <header class="exam-mobile-head">
+              <div class="exam-mobile-title">
+                <span class="subject-dot" :style="{ background: examColor(row).color }" />
+                <b>{{ row.subject }}</b>
+              </div>
+              <span class="exam-mobile-date">{{ row.exam_date }} {{ row.exam_time || '时刻待定' }}</span>
+            </header>
+            <p class="exam-mobile-meta">
+              地点：{{ row.location || '-' }} · 时长 {{ row.duration_minutes }} 分钟
+              <template v-if="row.note"> · 备注：{{ row.note }}</template>
+            </p>
+            <div class="exam-mobile-actions">
+              <el-button size="small" plain @click="toggleMobileExam(row.id)">
+                {{ expandedExamIds.has(row.id) ? '收起任务' : `任务（${tasksOf(row.id).length}）` }}
+              </el-button>
+              <el-button link type="primary" size="small" @click="openDialog(row)">编辑</el-button>
+              <el-button link type="primary" size="small" @click="openReminder('exam', row.id)">提醒</el-button>
+              <el-dropdown trigger="click" @command="(cmd) => onExamCommand(cmd, row)">
+                <el-button link type="primary" size="small" class="more-action-btn">更多<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="plan">倒推计划</el-dropdown-item>
+                    <el-dropdown-item command="review">考前回顾</el-dropdown-item>
+                    <el-dropdown-item command="ics">导入 ICS</el-dropdown-item>
+                    <el-dropdown-item command="delete" divided><span class="danger-item">删除</span></el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+            <div v-if="expandedExamIds.has(row.id)" class="mobile-task-panel">
+              <div class="task-panel-head">
+                <b>学习任务</b>
+                <el-button size="small" type="primary" plain @click="openTaskDialog(null, row)">
+                  <el-icon><Plus /></el-icon>&nbsp;添加任务
+                </el-button>
+              </div>
+              <p v-if="!tasksOf(row.id).length" class="mobile-task-empty">该科目还没有任务，可手动添加，或在 AI 分析后自动生成</p>
+              <div v-for="t in tasksOf(row.id)" :key="t.id" class="mobile-task-item">
+                <div class="mobile-task-top">
+                  <b>{{ t.title }}</b>
+                  <div class="mobile-task-tags">
+                    <el-tag size="small" :type="['', 'danger', 'warning', 'info'][t.priority] || 'info'">
+                      {{ { 1: '高', 2: '中', 3: '低' }[t.priority] || '中' }}
+                    </el-tag>
+                    <el-tag size="small" :type="t.is_done ? 'success' : 'info'">
+                      {{ t.is_done ? '已完成' : '待完成' }}
+                    </el-tag>
+                  </div>
+                </div>
+                <p class="task-meta">{{ t.plan_date }} · {{ taskTimeLabel(t) }} · {{ t.estimated_minutes }} 分 · {{ t.location || '地点待定' }} · {{ difficultyLabels[t.difficulty || 'medium'] }}</p>
+                <p v-if="t.repeat_group_id" class="task-meta">{{ taskRepeatLabel(t) }}</p>
+                <details v-if="t.detail" class="task-description"><summary>复习内容</summary><p>{{ t.detail }}</p></details>
+                <TaskSources :task-id="t.id" :exam-id="t.exam_id" :analysis-id="t.analysis_id" :knowledge-point="t.knowledge_point" :source-ids="t.source_ids || []" @updated="Object.assign(t,$event)" />
+                <div class="table-actions task-actions">
+                  <el-button v-if="!t.is_done" link type="success" size="small" @click="onCheckin(t)">打卡</el-button>
+                  <el-button v-else link size="small" @click="onUncheckin(t)">撤销</el-button>
+                  <el-button link type="primary" size="small" @click="openTaskDialog(t, row)">编辑</el-button>
+                  <el-button link type="primary" size="small" @click="openReminder('task', t.id)">提醒</el-button>
+                  <el-button link type="danger" size="small" @click="onDeleteTask(t)">删除</el-button>
+                  <el-button v-if="t.repeat_group_id" link type="danger" size="small" @click="onDeleteTaskSeries(t)">删除后续重复项</el-button>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
       </el-card>
     </template>
 
@@ -301,7 +380,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useDialogDraft, usePendingWork, useActionLock, confirmAction } from '../composables/usePendingWork'
 import { useRoute } from 'vue-router'
 import ReminderDialog from '../components/ReminderDialog.vue'
@@ -320,12 +399,38 @@ import { applyMockCalendarMove, moveCandidate, previewCalendarMove } from '../ut
 const viewMode = ref('list')
 const reviewExam = ref(null)
 const route = useRoute(), examTable = ref()
+const isMobile = ref(false)
+const expandedExamIds = ref(new Set())
+let mobileMq, onMobileChange
+const toggleMobileExam = (id) => {
+  const next = new Set(expandedExamIds.value)
+  next.has(id) ? next.delete(id) : next.add(id)
+  expandedExamIds.value = next
+}
+const onExamCommand = (cmd, row) => {
+  if (cmd === 'plan') openPlanDialog(row)
+  else if (cmd === 'review') reviewExam.value = row
+  else if (cmd === 'ics') onPickIcs(row)
+  else if (cmd === 'reminder') openReminder('exam', row.id)
+  else if (cmd === 'delete') onDelete(row)
+}
 const reminderVisible = ref(false), reminderKind = ref('exam'), reminderTarget = ref(null)
 function openReminder(kind, id) { reminderKind.value = kind; reminderTarget.value = id; reminderVisible.value = true }
 async function revealTarget() {
   const id = route.query.exam ? Number(route.query.exam) : tasks.value.find(t => t.id === Number(route.query.task))?.exam_id
   const row = exams.value.find(e => e.id === id)
-  if (row) { viewMode.value = 'list'; await nextTick(); examTable.value?.toggleRowExpansion(row, true); examTable.value?.setCurrentRow(row) }
+  if (row) {
+    viewMode.value = 'list'
+    await nextTick()
+    if (isMobile.value) {
+      const next = new Set(expandedExamIds.value)
+      next.add(row.id)
+      expandedExamIds.value = next
+    } else {
+      examTable.value?.toggleRowExpansion(row, true)
+      examTable.value?.setCurrentRow(row)
+    }
+  }
 }
 watch(() => route.fullPath, revealTarget)
 const exams = ref([])
@@ -742,7 +847,14 @@ const onCalendarMove = async proposal => {
 watch(tasks, value=>{if(USE_MOCK)mockStudySession.tasks=JSON.parse(JSON.stringify(value))},{deep:true,flush:'sync'})
 watch(exams, value=>{if(USE_MOCK)mockStudySession.exams=JSON.parse(JSON.stringify(value))},{deep:true,flush:'sync'})
 
-onMounted(load)
+onMounted(() => {
+  mobileMq = window.matchMedia('(max-width: 768px)')
+  onMobileChange = (e) => { isMobile.value = e.matches }
+  isMobile.value = mobileMq.matches
+  mobileMq.addEventListener('change', onMobileChange)
+  load()
+})
+onBeforeUnmount(() => mobileMq?.removeEventListener('change', onMobileChange))
 </script>
 
 <style scoped>
@@ -783,6 +895,106 @@ onMounted(load)
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.filter-subject {
+  width: 200px;
+}
+.filter-range {
+  width: 260px;
+}
+.table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+.table-actions.task-actions {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  white-space: normal;
+}
+.table-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.more-action-btn {
+  display: inline-flex;
+  align-items: center;
+}
+.danger-item {
+  color: var(--red, #c2472f);
+}
+.exam-mobile-list {
+  display: grid;
+  gap: 12px;
+}
+.exam-mobile-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-page);
+}
+.exam-mobile-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.exam-mobile-title {
+  display: inline-flex;
+  align-items: center;
+  font-size: 15px;
+  color: var(--text-hi);
+}
+.exam-mobile-date {
+  font-size: 12px;
+  font-family: var(--font-num);
+  color: var(--coral-deep);
+}
+.exam-mobile-meta {
+  margin: 8px 0 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-low);
+  overflow-wrap: anywhere;
+}
+.exam-mobile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.exam-mobile-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.mobile-task-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line-strong);
+}
+.mobile-task-empty {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--text-low);
+}
+.mobile-task-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.mobile-task-item:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.mobile-task-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mobile-task-tags {
+  display: inline-flex;
+  gap: 6px;
 }
 .subject-dot {
   display: inline-block;
@@ -841,5 +1053,6 @@ onMounted(load)
   line-height: 1.7;
 }
 
-@media (max-width: 800px) { .page-head { flex-wrap: wrap; } .head-sub { flex-basis: 100%; } }
+@media (max-width: 800px) { .page-head { flex-wrap: wrap; } .head-sub { flex-basis: 100%; order: 10; } }
+@media (max-width: 680px) { .filter-subject, .filter-range { width: 100%; } }
 </style>

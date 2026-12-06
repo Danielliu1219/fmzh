@@ -90,6 +90,15 @@ class ScoreTargetTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/ai/profile/2').status_code, 404)
         self.assertEqual(self.create_profile(exam_id=2).status_code, 404)
         self.assertEqual(self.client.get('/api/ai/profile/1').status_code, 404)
+        # allow_empty=true 对本人空状态返回 200 null，对他人考试仍 404
+        res_p = self.client.get('/api/ai/profile/1?allow_empty=true')
+        self.assertEqual(res_p.status_code, 200)
+        self.assertIsNone(res_p.json())
+        res_a = self.client.get('/api/ai/analyses/1?allow_empty=true')
+        self.assertEqual(res_a.status_code, 200)
+        self.assertIsNone(res_a.json())
+        self.assertEqual(self.client.get('/api/ai/profile/2?allow_empty=true').status_code, 404)
+        self.assertEqual(self.client.get('/api/ai/analyses/2?allow_empty=true').status_code, 404)
 
     def test_existing_profile_table_upgrade_is_additive_and_repeatable(self):
         with self.engine.begin() as conn:

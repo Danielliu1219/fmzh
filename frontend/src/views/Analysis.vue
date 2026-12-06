@@ -3,7 +3,16 @@
     <div class="page-head">
       <div>
         <p class="analysis-kicker">从零散资料，到有据可循的复习</p>
-        <h2>AI 复习分析</h2>
+        <div class="head-title-row">
+          <h2>AI 复习分析</h2>
+          <span
+            v-if="aiLimits?.daily_limit != null"
+            class="ai-quota-pill"
+            :class="{ exhausted: aiLimits.remaining_calls === 0 }"
+          >
+            今日 AI 额度：剩余 {{ aiLimits.remaining_calls }}/{{ aiLimits.daily_limit }} 次
+          </span>
+        </div>
       </div>
       <el-select
         v-model="examId"
@@ -119,12 +128,20 @@
             {{ examId ? '生成学习画像 →' : '选择课程后生成学习画像' }}
           </el-button>
         </div>
+        <el-alert
+          v-if="profileError"
+          type="error"
+          :title="profileError"
+          :closable="false"
+          show-icon
+          class="complete-alert"
+        />
         <AnalysisWait v-if="profileLoading" :job="profileJob" kind="profile" />
       </el-card>
 
       <!-- 第二步：画像确认 / 补全 -->
       <el-card v-if="step === 1" shadow="never" class="step-card">
-        <el-descriptions :column="2" border title="系统提取的学习画像">
+        <el-descriptions :column="narrowScreen ? 1 : 2" border title="系统提取的学习画像">
           <el-descriptions-item label="备考目标">
             {{ scoreBandText(profile.target_band) || targetText(profile.target) || '（未提取到）' }}
           </el-descriptions-item>
@@ -624,7 +641,7 @@
         <el-result
           icon="info"
           title="AI 正在分析你的资料…"
-          sub-title="模型正在思考并生成完整方案，可能需要数分钟；任务在后台执行，请勿重复提交"
+          sub-title="正在按阶段生成复习方案（通常 15–60 秒），任务在后台执行，请勿重复提交"
         >
           <template #extra>
             <AnalysisWait :job="analysisJob" />
@@ -638,8 +655,20 @@
         shadow="never"
         class="step-card"
       >
-        <el-result icon="error" title="分析没有成功" :sub-title="analyzeError">
+        <el-result
+          :icon="timedOutJobId ? 'warning' : 'error'"
+          :title="timedOutJobId ? '后台仍在处理中' : analyzeErrorStatus === 429 ? '已达调用限制' : '分析没有成功'"
+          :sub-title="analyzeError"
+        >
           <template #extra>
+            <el-button
+              v-if="timedOutJobId"
+              type="primary"
+              :loading="analyzing"
+              @click="onResumeAnalyze"
+            >
+              继续查询
+            </el-button>
             <el-button
               v-if="analyzeError.includes('资料')"
               type="primary"
@@ -648,7 +677,13 @@
               去上传资料
             </el-button>
             <el-button @click="backToProfile">返回上一步</el-button>
-            <el-button type="primary" @click="onAnalyze">重试</el-button>
+            <el-button
+              :type="timedOutJobId ? 'default' : 'primary'"
+              :loading="analyzing"
+              @click="onRetryAnalyze"
+            >
+              重新生成
+            </el-button>
           </template>
         </el-result>
       </el-card>
@@ -661,6 +696,8 @@ import { ElMessage } from 'element-plus'
 import { usePendingWork, useActionLock, confirmAction } from '../composables/usePendingWork'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { aiApi, examApi, studyApi } from '../api'
+import { resumeModelJob } from '../api/modelJobs'
+import { extractJobError } from '../utils/modelJobFeedback'
 import { USE_MOCK, getToday, mockStudySession } from '../mock/dashboard'
 import { buildStudyPlan, applyStudyPlan } from '../utils/studyPlan'
 import { daysUntil } from '../utils/studyProgress'
@@ -705,8 +742,10 @@ const reviewSections = computed(() => [
 let savedScrollTop = 0
 const sectionOffset = () => {
   const header = document.querySelector('.header')?.getBoundingClientRect().bottom || 0
-  const index = window.matchMedia('(max-width: 900px)').matches ? document.querySelector('.analysis-index')?.offsetHeight || 0 : 0
-  return header + index + 24
+  const indexEl = document.querySelector('.analysis-index')
+  const indexHeight =
+    indexEl && getComputedStyle(indexEl).position === 'sticky' ? indexEl.offsetHeight || 0 : 0
+  return header + indexHeight + 24
 }
 const updateActiveSection = () => {
   const sections = [...(resultContentRef.value?.querySelectorAll('[data-review-section]') || [])]
@@ -728,6 +767,7 @@ onActivated(async () => {
   await nextTick()
   resizeCharts()
   window.scrollTo({ top: savedScrollTop, behavior: 'instant' })
+  loadLimits()
   const requested = Number(route.query.exam)
   if (exams.value.some(exam => exam.id === requested) && requested !== examId.value) {
     examId.value = requested
@@ -766,12 +806,27 @@ const profile = ref(null)
 const result = ref(null)
 const analysisId = ref(null)
 const profileLoading = ref(false)
+const profileError = ref('')
 const profileJob = ref(null)
 const qaJob = ref(null)
 const analyzing = ref(false)
 const analysisJob = ref(null)
 let analysisPageActive = true
 const analyzeError = ref('')
+const analyzeErrorStatus = ref(null)
+const timedOutJobId = ref(null)
+const timedOutStartedAt = ref(null)
+const aiLimits = ref(null)
+const narrowScreen = ref(false)
+let narrowMq, onNarrowChange
+const loadLimits = async () => {
+  if (USE_MOCK) return
+  try {
+    aiLimits.value = await aiApi.limits()
+  } catch {
+    /* 额度读取失败不影响主流程 */
+  }
+}
 const schedulingNote = ref('')
 const mastery = ref([])
 const masteryLoading = ref(false)
@@ -852,6 +907,7 @@ const weightColor = (w) =>
 const onExtractProfile = async () => {
   if (!examId.value || courseLoading.value) return
   profileLoading.value = true
+  profileError.value = ''
   profileJob.value = { status: 'submitting', startedAt: Date.now() }
   try {
     if (USE_MOCK) {
@@ -894,10 +950,11 @@ const onExtractProfile = async () => {
     step.value = 1
     if (profile.value.is_complete) ElMessage.success('画像提取完成')
     else ElMessage.warning('画像缺少部分信息，请补全')
-  } catch {
-    /* 错误提示已由拦截器弹出，留在当前步骤 */
+  } catch (e) {
+    profileError.value = extractJobError(e).message
   } finally {
     profileLoading.value = false
+    loadLimits()
   }
 }
 
@@ -1105,6 +1162,7 @@ const renderFrequencyChart = async () => {
   await nextTick()
   const points = sortedKnowledge.value
   if (!frequencyChartRef.value || !points.length) return
+  const narrow = window.innerWidth <= 560
   frequencyChart = echarts.init(frequencyChartRef.value)
   frequencyChart.setOption({
     tooltip: {
@@ -1116,11 +1174,11 @@ const renderFrequencyChart = async () => {
         return `${point.name}\n权重 ${Math.round(point.weight * 100)}%${count}`
       },
     },
-    grid: { left: 8, right: 112, top: 20, bottom: 28, containLabel: true },
+    grid: { left: 8, right: narrow ? 72 : 112, top: 20, bottom: 28, containLabel: true },
     xAxis: { type: 'value', max: Math.max(20, Math.ceil(Math.max(...points.map(point => point.weight)) * 10) * 10),
       axisLabel: { formatter: '{value}%' } },
     yAxis: { type: 'category', inverse: true, data: points.map(point => point.name),
-      axisLabel: { width: 140, overflow: 'break', interval: 0, fontSize: 11 } },
+      axisLabel: { width: narrow ? 96 : 140, overflow: 'break', interval: 0, fontSize: 11 } },
     series: [{ type: 'bar', barMaxWidth: 22, data: points.map(point => Math.round(point.weight * 100)),
       itemStyle: { color: '#e66348', borderRadius: [0, 4, 4, 0] },
       label: { show: true, position: 'right', color: '#454e48', formatter: params => {
@@ -1217,6 +1275,7 @@ const onAsk = async () => {
     if (!e.notified) ElMessage.error(e?.response?.data?.detail || e.message || '提问失败，请稍后重试')
   } finally {
     qaLoading.value = false
+    loadLimits()
     await scrollQaToBottom()
   }
 }
@@ -1269,7 +1328,7 @@ const onReplanApply = async () => {
       replanPreview.value = await aiApi.replan(examId.value, true, replanPreview.value.fingerprint)
       try {
         const latest = await aiApi.latestAnalysis(examId.value)
-        result.value = latest.result
+        if (latest?.result) result.value = latest.result
       } catch {
         /* 保留当前展示 */
       }
@@ -1287,13 +1346,44 @@ const onReplanApply = async () => {
   }
 }
 
-const onAnalyze = async () => {
+const applyAnalysisResult = async (resp) => {
+  result.value = resp.result
+  analysisId.value = resp.id
+  if (resp.scheduling && !resp.scheduling.applied)
+    schedulingNote.value =
+      '分析已完成，但新任务无法在全科预算内排完，因此没有写入或覆盖现有任务。请调整预算、复习范围或目标后重新生成。'
+  await loadStudy()
+  await renderFrequencyChart()
+  await loadQa()
+  if (schedulingNote.value) ElMessage.warning(schedulingNote.value)
+  else
+    ElMessage.success(
+      USE_MOCK
+        ? '示例分析与全科计划已更新，本次演示内有效'
+        : '分析完成，复习计划已生成每日任务',
+    )
+}
+
+const handleAnalyzeFailure = (e) => {
+  const info = extractJobError(e)
+  analyzeError.value = info.message
+  analyzeErrorStatus.value = info.status
+  timedOutJobId.value = info.isTimeout ? info.jobId : null
+  timedOutStartedAt.value = info.isTimeout ? info.startedAt : null
+}
+
+const onAnalyze = async (opts) => {
+  const skipConfirm = Boolean(opts && typeof opts === 'object' && opts.skipConfirm)
+  const forceNew = Boolean(opts && typeof opts === 'object' && opts.forceNew)
   return analysisAction.run(async () => {
   if (!examId.value || analyzing.value) return
-  if(!await confirmAction('生成分析会保存新的分析结果，并替换本科未完成且未定时的AI任务，按全科预算重排；手动任务、固定时段和已完成历史保留。确认生成？','生成复习分析',{confirmButtonText:'确认生成',cancelButtonText:'继续检查'})) return
+  if(!skipConfirm && !await confirmAction('生成分析会保存新的分析结果，并替换本科未完成且未定时的AI任务，按全科预算重排；手动任务、固定时段和已完成历史保留。确认生成？','生成复习分析',{confirmButtonText:'确认生成',cancelButtonText:'继续检查'})) return
   analyzing.value = true
   analysisJob.value = { status: 'submitting', startedAt: Date.now(), updatedAt: null }
   analyzeError.value = ''
+  analyzeErrorStatus.value = null
+  timedOutJobId.value = null
+  timedOutStartedAt.value = null
   schedulingNote.value = ''
   result.value = null
   step.value = 2
@@ -1354,43 +1444,64 @@ const onAnalyze = async () => {
         schedulingNote.value =
           '示例分析已完成，但全科容量不足，新任务未覆盖原计划。请先调整时间或任务。'
       else mockStudySession.tasks = applyStudyPlan(candidate, plan)
+      await loadStudy()
+      await renderFrequencyChart()
+      await loadQa()
+      if (schedulingNote.value) ElMessage.warning(schedulingNote.value)
+      else ElMessage.success('示例分析与全科计划已更新，本次演示内有效')
     } else {
       const resp = await aiApi.analyze(examId.value, progress => {
         if (analysisPageActive) analysisJob.value = progress
-      })
-      result.value = resp.result
-      analysisId.value = resp.id
-      if (resp.scheduling && !resp.scheduling.applied)
-        schedulingNote.value =
-          '分析已完成，但新任务无法在全科预算内排完，因此没有写入或覆盖现有任务。请调整预算、复习范围或目标后重新生成。'
+      }, { forceNew })
+      await applyAnalysisResult(resp)
     }
-    await loadStudy()
-    await renderFrequencyChart()
-    await loadQa()
-    if (schedulingNote.value) ElMessage.warning(schedulingNote.value)
-    else
-      ElMessage.success(
-        USE_MOCK
-          ? '示例分析与全科计划已更新，本次演示内有效'
-          : '分析完成，复习计划已生成每日任务',
-      )
   } catch (e) {
-    // 失败时展示原因和出口，避免页面空白
-    analyzeError.value =
-      e?.response?.data?.detail || e?.message || '网络异常，请稍后重试'
+    handleAnalyzeFailure(e)
   } finally {
     analyzing.value = false
+    loadLimits()
   }
   })
+}
+
+const onRetryAnalyze = () => onAnalyze({ skipConfirm: true, forceNew: true })
+
+const onResumeAnalyze = async () => {
+  if (!timedOutJobId.value || analyzing.value) return
+  const jobId = timedOutJobId.value
+  const startedAt = timedOutStartedAt.value || Date.now()
+  analyzing.value = true
+  analyzeError.value = ''
+  analyzeErrorStatus.value = null
+  analysisJob.value = { jobId, status: 'running', startedAt, updatedAt: Date.now() }
+  try {
+    const resp = await resumeModelJob(
+      jobId,
+      (progress) => { if (analysisPageActive) analysisJob.value = progress },
+      { startedAt },
+    )
+    timedOutJobId.value = null
+    timedOutStartedAt.value = null
+    await applyAnalysisResult(resp)
+  } catch (e) {
+    handleAnalyzeFailure(e)
+  } finally {
+    analyzing.value = false
+    loadLimits()
+  }
 }
 
 const onBackToDescribe = () => {
   step.value = 0
   analyzeError.value = ''
+  analyzeErrorStatus.value = null
+  timedOutJobId.value = null
 }
 
 const backToProfile = () => {
   analyzeError.value = ''
+  analyzeErrorStatus.value = null
+  timedOutJobId.value = null
   step.value = profile.value ? 1 : 0
 }
 
@@ -1407,7 +1518,11 @@ const onExamChange = async () => {
   replanPreview.value = null
   replanVisible.value = false
   step.value = 0
+  profileError.value = ''
   analyzeError.value = ''
+  analyzeErrorStatus.value = null
+  timedOutJobId.value = null
+  timedOutStartedAt.value = null
   profile.value = null
   result.value = null
   analysisId.value = null
@@ -1446,7 +1561,7 @@ const onExamChange = async () => {
       const [savedProfile, savedAnalysis] = await Promise.allSettled([
         aiApi.savedProfile(examId.value), aiApi.latestAnalysis(examId.value),
       ])
-      if (!draft && !hasPublicDraft && savedProfile.status === 'fulfilled') {
+      if (!draft && !hasPublicDraft && savedProfile.status === 'fulfilled' && savedProfile.value) {
         const saved = savedProfile.value
         profile.value = saved
         rawText.value = saved.raw_text
@@ -1456,7 +1571,7 @@ const onExamChange = async () => {
           weak_chapters: (saved.weak_chapters || []).join('、'),
         })
       }
-      if (savedAnalysis.status === 'fulfilled') {
+      if (savedAnalysis.status === 'fulfilled' && savedAnalysis.value) {
         result.value = savedAnalysis.value.result
         analysisId.value = savedAnalysis.value.id
       }
@@ -1471,12 +1586,17 @@ watch([examId, analysisId], loadMastery)
 usePendingWork(() => ({retainOnNavigation:true,busy:[analyzing.value && '分析生成',profileLoading.value && '画像保存',replanApplying.value && '反馈重排',qaLoading.value && '资料问答'].filter(Boolean),warning:[analysisBaseline.value && analysisBaseline.value!==analysisSnapshot() && '备考描述或目标表单有未保存修改，刷新页面或退出登录会清除草稿。',[...courseDrafts.values()].some(d => d.dirty) && '其他科目还有只保存在当前页面的备考草稿，刷新页面或退出登录会清除。',qaInput.value.trim() && '资料问答有尚未发送的文字，刷新页面或退出登录会清除。'].filter(Boolean)}))
 
 onMounted(async () => {
+  narrowMq = window.matchMedia('(max-width: 680px)')
+  onNarrowChange = (e) => { narrowScreen.value = e.matches }
+  narrowScreen.value = narrowMq.matches
+  narrowMq.addEventListener('change', onNarrowChange)
   if (USE_MOCK) {
     exams.value = structuredClone(mockStudySession.exams)
     brief.daily_hours = mockStudySession.daily_minutes / 60
   } else {
     exams.value = await examApi.list()
     brief.daily_hours = (await studyApi.settings()).daily_minutes / 60
+    loadLimits()
   }
   const requested = Number(route.query.exam)
   if (exams.value.some((e) => e.id === requested)) {
@@ -1495,6 +1615,7 @@ watch([step, analysisId], async () => {
 
 onBeforeUnmount(() => {
   analysisPageActive = false
+  narrowMq?.removeEventListener('change', onNarrowChange)
   window.removeEventListener('resize', resizeCharts)
   window.removeEventListener('scroll', updateActiveSection)
   frequencyChart?.dispose()
@@ -1522,16 +1643,50 @@ onBeforeUnmount(() => {
 .phase-track i { display: block; height: 100%; background: var(--coral); }
 @media (max-width: 900px) {
   .analysis-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  .analysis-index { top: var(--app-header-height, 76px); z-index: 10; max-height: none; overflow: visible; background: var(--bg-page); padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .analysis-index {
+    position: static;
+    max-height: none;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    background: var(--bg-page);
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
   .index-caption { display: none; }
-  .analysis-index nav { display: flex; overflow-x: auto; gap: 4px; }
-  .analysis-index a { flex-shrink: 0; padding: 9px 10px; font-size: 12px; border-left: 0; border-bottom: 2px solid transparent; }
+  .analysis-index nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+  .analysis-index a {
+    flex: 0 1 auto;
+    max-width: 100%;
+    padding: 6px 10px;
+    font-size: 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg-card);
+  }
+  .analysis-index a.active {
+    border-color: var(--coral);
+  }
   .analysis-index a > span { display: none; }
 }
 @media (max-width: 560px) {
   .strategy-phases { gap: 12px; }
   .strategy-phases strong { font-size: 30px; }
   .strategy-phases article > span { font-size: 12px; }
+  .knowledge-list article {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px 10px;
+    align-items: baseline;
+  }
+  .knowledge-body { grid-column: 1 / -1; }
+  .knowledge-weight { grid-column: 3; grid-row: 1; }
+  .qa-bubble { max-width: 92%; }
 }
 
 .page-head {
@@ -1541,6 +1696,28 @@ onBeforeUnmount(() => {
   margin-bottom: 16px;
   gap: 20px;
   flex-wrap: wrap;
+}
+.head-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.ai-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.ai-quota-pill.exhausted {
+  color: var(--coral-deep);
+  background: var(--coral-soft);
+  border-color: var(--coral);
 }
 .page-head h2 {
   color: var(--text-hi);
@@ -1967,6 +2144,8 @@ onBeforeUnmount(() => {
 .flash-controls {
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 12px;
 }
 .flash-count {
@@ -1992,6 +2171,8 @@ onBeforeUnmount(() => {
 }
 .qa-bubble {
   max-width: 78%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   background: var(--bg-soft);
   border: 1px solid var(--line);
@@ -2020,10 +2201,12 @@ onBeforeUnmount(() => {
 }
 .qa-input-box {
   flex: 1;
+  min-width: 0;
 }
 .replan-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 14px;
 }
 .replan-tip {

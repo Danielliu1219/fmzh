@@ -99,6 +99,7 @@ def submit(
         >= 2
     ):
         raise HTTPException(429, "已有大模型任务正在处理，请等待完成")
+    model_usage.check_quota(db, user.id)
     # 在账号写锁内捕获资源生命周期；重试哈希仍只依赖客户端参数。
     stored_data = dict(data)
     if payload.kind != "weekly":
