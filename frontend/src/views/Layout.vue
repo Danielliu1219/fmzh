@@ -82,7 +82,8 @@ onMounted(() => {
   headerObserver.observe(headerRef.value.$el)
 })
 onBeforeUnmount(() => headerObserver?.disconnect())
-watch(() => route.fullPath, () => notices.refresh(), { immediate: true })
+onMounted(() => notices.startScheduler())
+watch(() => route.fullPath, () => notices.refresh(false, { quiet: true }))
 onBeforeUnmount(() => notices.reset())
 onMounted(() => window.addEventListener('beforeunload',protectBrowserClose))
 onBeforeUnmount(() => window.removeEventListener('beforeunload',protectBrowserClose))
@@ -109,7 +110,7 @@ const logoutFlow = createLogoutFlow({work:pendingWork, token:() => localStorage.
   confirm:message => confirmAction(message,'退出登录',{confirmButtonText:'退出登录',cancelButtonText:'继续学习'}),
   revoke:token => USE_MOCK ? Promise.resolve() : authApi.logout(token),
   notify:message => ElMessage.warning(message),
-  clear:async () => {userStore.logout();ElMessage.success('已退出登录');await router.replace('/login')},
+  clear:async () => {notices.reset();userStore.logout();ElMessage.success('已退出登录');await router.replace('/login')},
 })
 const onLogout = async () => {
   if(loggingOut.value) return
@@ -277,11 +278,29 @@ const onLogout = async () => {
     flex-shrink: 0;
   }
 }
-@media (max-width: 560px) {
+@media (max-width: 640px) {
   .header {
-    padding: 12px 18px 8px;
-    gap: 12px;
+    padding: 10px 14px 8px;
+    gap: 10px 12px;
   }
+  .nav {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    overflow-x: visible;
+    margin-inline: 0;
+    padding-bottom: 2px;
+  }
+  .nav-link {
+    text-align: center;
+    padding: 6px 4px;
+    font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@media (max-width: 560px) {
   .logo {
     width: 32px;
     height: 32px;
@@ -295,14 +314,6 @@ const onLogout = async () => {
   .subtitle {
     font-size: 8px;
     letter-spacing: 2px;
-  }
-  .nav {
-    gap: 4px;
-    margin-inline: -3px;
-  }
-  .nav-link {
-    padding: 7px 10px;
-    font-size: 11px;
   }
   .user-area {
     gap: 8px;

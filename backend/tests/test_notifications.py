@@ -153,6 +153,23 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(self.check(), 0)
         self.assertFalse(self.history()['items'][0]['target_available'])
 
+    def test_check_returns_next_due_at_and_server_now(self):
+        # 未来两条提醒：task 在 11:30，exam 在 12:00；应返回最早的 11:30（UTC 03:30）
+        self.rule(kind='exam', clock='12:00', advance=0, enabled=True)
+        self.rule(kind='task', clock='11:30', advance=0, enabled=True)
+        res = self.call('POST', '/notifications/check')
+        self.assertEqual(res['created'], 0)
+        self.assertEqual(res['server_now'], '2026-10-17T03:00:00+00:00')
+        self.assertEqual(res['next_due_at'], '2026-10-17T03:30:00+00:00')
+        # 勾选完成任务后，最早未来提醒变为 exam（12:00 -> UTC 04:00）
+        self.call('POST', f"/tasks/{self.task['id']}/checkin")
+        res2 = self.call('POST', '/notifications/check')
+        self.assertEqual(res2['next_due_at'], '2026-10-17T04:00:00+00:00')
+        # 关闭 exam 提醒后，无未来提醒 -> next_due_at 为 None
+        self.rule(kind='exam', clock='12:00', advance=0, enabled=False)
+        res3 = self.call('POST', '/notifications/check')
+        self.assertIsNone(res3['next_due_at'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -28,6 +28,7 @@ from ..schemas.schemas import (
 from ..services.file_parser import parse_file, parse_document
 from ..services.material_weight import default_weight_for
 from ..services.source_recognition import suggest_source
+from ..services.task_conflicts import lock_schedule
 from ..services.upload_guard import (
     UploadRejected,
     check_content_head,
@@ -85,7 +86,7 @@ def _get_own_material(db: Session, user: User, material_id: int) -> Material:
 
 
 @router.post("", response_model=MaterialOut, summary="上传资料；文档、课件和图片在后台解析")
-async def upload_material(
+def upload_material(
     request: Request,
     file: UploadFile = File(...),
     title: str = Form(..., max_length=128),
@@ -107,64 +108,53 @@ async def upload_material(
     chosen_title=title.strip() or (file.filename or '未命名资料')
     if len(chosen_title)>128:
         raise HTTPException(422,'默认资料标题超过128字，请填写一个较短的标题')
+    user_id, auth_key = user.id, user.auth_key
     if exam_id is not None:
-        exam = db.query(Exam).filter(Exam.id == exam_id, Exam.user_id == user.id).first()
-        if exam is None:
+        if not db.query(Exam.id).filter_by(id=exam_id, user_id=user_id).first():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="考试不存在")
+    db.rollback()  # 文件处理期间释放读取事务；保存时重新核对账号及科目。
 
     # 读取并做大小 + 内容头校验
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    content = await file.read(max_bytes + 1)
+    content = file.file.read(max_bytes + 1)
     try:
         check_size(content, settings.MAX_UPLOAD_SIZE_MB)
-        await run_in_threadpool(check_content_head,content,ext)
+        check_content_head(content, ext)
     except UploadRejected as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    from ..services.task_conflicts import lock_schedule
-    lock_schedule(db,user.id,auth_key=user.auth_key)
-    if exam_id is not None and not db.query(Exam.id).filter(Exam.id==exam_id,Exam.user_id==user.id).first():
-        raise HTTPException(404,'考试已变化，请重新选择科目')
-    used=db.query(func.coalesce(func.sum(Material.file_size),0)).filter(Material.user_id==user.id).scalar()
-    if used+len(content)>max(1,settings.USER_STORAGE_LIMIT_MB)*1024*1024:
-        raise HTTPException(413,'上传将超过个人资料容量，请先清理不需要的资料')
-    # 保存到 uploads/{user_id}/{随机名}.{ext}
-    user_dir = UPLOAD_DIR / str(user.id)
+    user_dir = UPLOAD_DIR / str(user_id)
     user_dir.mkdir(parents=True, exist_ok=True)
     stored_path = user_dir / f"{uuid.uuid4().hex}.{ext}"
-    stored_path.write_bytes(content)
-
-    # 解析正文
-    text_content = ""
-    text_locations = []
-    parse_status = 'pending'
-    parse_error = ''
-    if ext=='txt':
-        try:
-            text_content,text_locations=await run_in_threadpool(parse_document,stored_path,ext)
-            parse_status='done' if text_content.strip() else 'failed'
-        except Exception:
-            parse_status='failed'
-        if parse_status=='failed': parse_error='无法提取文字，请检查文本编码或内容后重试'
-
-    material = Material(
-        user_id=user.id,
-        exam_id=exam_id,
-        title=chosen_title,
-        source_type=source_type,
-        file_path=str(stored_path),  # 存绝对路径，删除文件时不依赖启动目录
-        file_type=ext,
-        text_content=text_content,
-        text_locations=json.dumps(text_locations, ensure_ascii=False),
-        parse_status=parse_status,
-        parse_error=parse_error, file_size=len(content), parse_request_id=getattr(request.state,'request_id',''),
-        description=description,
-        tags=tags,
-        # 资料权重（用例 4.2）：先按来源层级给默认值，学生可再手动调整
-        weight=weight if weight is not None else default_weight_for(source_type),
-    )
-    db.add(material)
     try:
+        stored_path.write_bytes(content)
+        text_content, locations = "", []
+        parse_status, parse_error = "pending", ""
+        if ext == "txt":
+            try:
+                text_content, locations = parse_document(stored_path, ext)
+            except Exception:
+                pass  # 保存原文件，允许用户在解析失败后重试。
+            parse_status = "done" if text_content.strip() else "failed"
+            if parse_status == "failed":
+                parse_error = "无法提取文字，请检查文本编码或内容后重试"
+
+        material = Material(
+            user_id=user_id, exam_id=exam_id, title=chosen_title, source_type=source_type,
+            file_path=str(stored_path), file_type=ext, file_size=len(content),
+            text_content=text_content, text_locations=json.dumps(locations, ensure_ascii=False),
+            parse_status=parse_status, parse_error=parse_error,
+            parse_request_id=getattr(request.state, 'request_id', ''),
+            description=description, tags=tags,
+            weight=weight if weight is not None else default_weight_for(source_type),
+        )
+        lock_schedule(db, user_id, auth_key=auth_key)
+        if exam_id is not None and not db.query(Exam.id).filter_by(id=exam_id, user_id=user_id).first():
+            raise HTTPException(404, '考试已变化，请重新选择科目')
+        used = db.query(func.coalesce(func.sum(Material.file_size), 0)).filter_by(user_id=user_id).scalar()
+        if used + len(content) > max(1, settings.USER_STORAGE_LIMIT_MB) * 1024 * 1024:
+            raise HTTPException(413, '上传将超过个人资料容量，请先清理不需要的资料')
+        db.add(material)
         db.commit()
     except Exception:
         db.rollback()

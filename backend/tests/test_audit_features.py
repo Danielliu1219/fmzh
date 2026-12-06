@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from fastapi import HTTPException
 from PIL import Image
 from pptx import Presentation
+from app.config import settings
 from app.models.models import (
     Analysis,
     FocusSession,
@@ -372,6 +373,32 @@ class AuditFeatureTests(unittest.TestCase):
             self.assertEqual(response.status_code, 413)
         self.assertEqual(len(self.call("GET", "/materials")), 1)
 
+    def test_parallel_txt_parse_then_compete_for_last_storage_slot(self):
+        parsing = Barrier(2)
+        parse_document = materials.parse_document
+        content = b'A' * (600 * 1024)
+
+        def parse_together(path, ext):
+            parsing.wait(timeout=5)
+            return parse_document(path, ext)
+
+        def upload(title):
+            return self.client.post('/api/materials', headers=self.headers, data={'title': title},
+                                    files={'file': ('notes.txt', content, 'text/plain')})
+
+        with (
+            patch.object(materials.settings, 'USER_STORAGE_LIMIT_MB', 1),
+            patch.object(materials, 'parse_document', side_effect=parse_together),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            responses = list(pool.map(upload, ['first', 'second']))
+        self.assertEqual(sorted(r.status_code for r in responses), [200, 413])
+        self.assertEqual(next(r.json()['parse_status'] for r in responses if r.status_code == 200), 'done')
+        files = list((self.root / 'uploads').rglob('*.txt'))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_size, len(content))
+        self.assertEqual(self.call('GET', '/materials/storage')['used_bytes'], len(content))
+
     def test_filename_fallback_cannot_bypass_material_title_limit_or_leave_a_file(self):
         response=self.client.post('/api/materials',headers=self.headers,
             data={'title':' '},files={'file':('a'*129+'.txt',b'notes')})
@@ -448,10 +475,11 @@ class AuditFeatureTests(unittest.TestCase):
             material_parsing.stop()
             self.assertEqual(worker.call_count, 1)
 
-    def test_model_usage_is_persistent_user_scoped_and_unlimited(self):
+    def test_model_usage_is_persistent_user_scoped_and_enforces_daily_limit(self):
         other = self.register("other")
         with Session(self.engine) as db:
             owner = db.get(User, 1)
+            peer = db.get(User, other["user"]["id"])
 
             @model_usage.metered
             def invoke(*, user, db):
@@ -459,29 +487,84 @@ class AuditFeatureTests(unittest.TestCase):
 
             invoke(user=owner, db=db)
             invoke(user=owner, db=db)
-            invoke(user=db.get(User, other["user"]["id"]), db=db)
-            self.assertEqual(model_usage.limits(db, 1)["used_calls"], 2)
-            self.assertIsNone(model_usage.limits(db, 1)["daily_limit"])
-            self.assertIsNone(model_usage.limits(db, 1)["remaining_calls"])
+            invoke(user=peer, db=db)
+            owner_limits = model_usage.limits(db, 1)
+            peer_limits = model_usage.limits(db, peer.id)
+            self.assertEqual(owner_limits["daily_limit"], 50)
+            self.assertEqual(owner_limits["used_calls"], 2)
+            self.assertEqual(owner_limits["remaining_calls"], 48)
+            self.assertEqual(peer_limits["used_calls"], 1)
+            self.assertEqual(peer_limits["remaining_calls"], 49)
+            with patch.object(settings, "LLM_DAILY_LIMIT", 0):
+                unlimited = model_usage.limits(db, 1)
+                self.assertIsNone(unlimited["daily_limit"])
+                self.assertIsNone(unlimited["remaining_calls"])
 
-    def test_concurrent_model_calls_are_counted_without_a_daily_limit(self):
+    def test_concurrent_model_calls_enforce_daily_limit_atomically(self):
+        other = self.register("peer_concurrent")
+        peer_id = other["user"]["id"]
+
         @model_usage.metered
         def reserve(*, user, db):
             model_usage.reserve_call()
 
-        def invoke(_):
+        def invoke(uid):
             with Session(self.engine) as db:
                 try:
-                    reserve(user=db.get(User, 1), db=db)
+                    reserve(user=db.get(User, uid), db=db)
                     return 200
                 except HTTPException as error:
                     return error.status_code
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            statuses = list(pool.map(invoke, range(8)))
-        self.assertEqual(statuses, [200] * 8)
-        with Session(self.engine) as db:
-            self.assertEqual(model_usage.limits(db, 1)["used_calls"], 8)
+        with patch.object(settings, "LLM_DAILY_LIMIT", 5):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                statuses = list(pool.map(lambda _: invoke(1), range(8)))
+            self.assertEqual(statuses.count(200), 5)
+            self.assertEqual(statuses.count(429), 3)
+            self.assertEqual(invoke(peer_id), 200)
+            with Session(self.engine) as db:
+                info = model_usage.limits(db, 1)
+                self.assertEqual(info["daily_limit"], 5)
+                self.assertEqual(info["used_calls"], 5)
+                self.assertEqual(info["remaining_calls"], 0)
+
+    def test_daily_model_call_limit_blocks_profile_and_jobs_per_user(self):
+        self.client.app.include_router(jobs.router, prefix="/api/ai")
+        eid = self.course()
+        other = self.register("peer_limit")
+        peer_headers = {"Authorization": "Bearer " + other["access_token"]}
+        peer_exam = self.call(
+            "POST",
+            "/exams",
+            dict(subject="线性代数", exam_date=str(date.today() + timedelta(days=7))),
+            headers=peer_headers,
+        )["id"]
+        with patch.object(settings, "LLM_DAILY_LIMIT", 2):
+            self.call("POST", "/ai/profile", dict(exam_id=eid, raw_text="保及格还有5天每天2小时"))
+            self.call("POST", "/ai/profile", dict(exam_id=eid, raw_text="稳中等还有5天每天3小时"))
+            with patch.object(ai, "chat_json", side_effect=AssertionError("upstream must not be called")):
+                err_profile = self.call(
+                    "POST", "/ai/profile", dict(exam_id=eid, raw_text="第三次应拦截"), status=429
+                )
+                self.assertIn("2/2", err_profile["detail"])
+                err_job = self.call(
+                    "POST",
+                    "/ai/jobs",
+                    dict(kind="profile", request_key="quota-exceeded-key", payload=dict(exam_id=eid, raw_text="超限")),
+                    status=429,
+                )
+                self.assertIn("2/2", err_job["detail"])
+            # 另一账号配额独立
+            self.call(
+                "POST",
+                "/ai/profile",
+                dict(exam_id=peer_exam, raw_text="保及格还有6天每天2小时"),
+                headers=peer_headers,
+            )
+            limits_a = self.call("GET", "/ai/limits")
+            limits_b = self.call("GET", "/ai/limits", headers=peer_headers)
+            self.assertEqual((limits_a["daily_limit"], limits_a["used_calls"], limits_a["remaining_calls"]), (2, 2, 0))
+            self.assertEqual((limits_b["daily_limit"], limits_b["used_calls"], limits_b["remaining_calls"]), (2, 1, 1))
 
     def test_weekly_report_reads_saved_snapshot_without_generating_or_changing_it(self):
         self.assertIsNone(self.call('GET', '/reports/weekly'))

@@ -1,5 +1,5 @@
 <template>
-  <section class="study-calendar" aria-labelledby="calendar-heading" :aria-busy="busy || loading" v-loading="loading">
+  <section class="study-calendar" :class="{ 'is-dragging': dragActive }" aria-labelledby="calendar-heading" :aria-busy="busy || loading" v-loading="loading">
     <header class="calendar-toolbar">
       <div><p class="calendar-kicker">把复习放进时间里</p><h3 id="calendar-heading">{{ periodTitle }}</h3></div>
       <div class="calendar-controls">
@@ -17,11 +17,34 @@
 
     <el-calendar v-if="mode === 'month'" v-model="monthDate">
       <template #date-cell="{ data }">
-        <div class="month-cell" @dragover.prevent="allowDrop" @drop.prevent="dropOnDate($event, data.day)">
+        <div
+          class="month-cell"
+          :class="{ 'is-hover': hoverZone === `month:${data.day}` }"
+          @dragenter.prevent="enterZone($event, `month:${data.day}`)"
+          @dragover.prevent="enterZone($event, `month:${data.day}`)"
+          @dragleave="leaveZone($event, `month:${data.day}`)"
+          @drop.prevent="dropOnDate($event, data.day)"
+        >
           <span class="month-number">{{ Number(data.day.slice(8)) }}</span>
-          <button v-for="exam in examsFor(data.day)" :key="`exam-${exam.id}`" class="month-exam" @click="$emit('edit-exam', exam)">考试 · {{ exam.subject }}</button>
-          <button v-for="task in tasksFor(data.day).slice(0, 3)" :key="task.id" class="calendar-task month-task" :style="taskColor(task)" :draggable="!task.is_done && !busy" :disabled="busy" :aria-label="taskLabel(task)" @dragstart="beginDrag($event, task)" @dragend="endDrag" @click="openTask(task)">{{ task.start_time || '待安排' }} · {{ task.title }}</button>
-          <button v-if="tasksFor(data.day).length > 3" class="more-tasks" @click="anchor = data.day; mode = 'day'">查看当日全部 {{ tasksFor(data.day).length }} 项</button>
+          <button v-for="exam in examsFor(data.day)" :key="`exam-${exam.id}`" class="month-exam" @click.stop="$emit('edit-exam', exam)">考试 · {{ exam.subject }}</button>
+          <div
+            v-for="task in tasksFor(data.day).slice(0, 3)"
+            :key="task.id"
+            role="button"
+            :tabindex="busy ? -1 : 0"
+            class="calendar-task month-task"
+            :class="{ disabled: busy }"
+            :style="taskColor(task)"
+            :draggable="!task.is_done && !busy"
+            :aria-disabled="busy ? 'true' : undefined"
+            :aria-label="taskLabel(task)"
+            @dragstart="beginDrag($event, task)"
+            @dragend="endDrag"
+            @click.stop="openTask(task)"
+            @keydown.enter.prevent="openTask(task)"
+            @keydown.space.prevent="openTask(task)"
+          >{{ task.start_time || '待安排' }} · {{ task.title }}</div>
+          <button v-if="tasksFor(data.day).length > 3" class="more-tasks" @click.stop="anchor = data.day; mode = 'day'">查看当日全部 {{ tasksFor(data.day).length }} 项</button>
         </div>
       </template>
     </el-calendar>
@@ -30,10 +53,36 @@
       <div class="date-only-panel">
         <div class="section-label">考试与待安排任务 <span>考试未指定时刻；未定时任务可拖进下方时间轴</span></div>
         <div class="day-shelves" :class="{ week: mode === 'week' }">
-          <section v-for="day in days" :key="day" class="day-shelf" :aria-label="`${day} 时间待安排`" @dragover.prevent="allowDrop" @drop.prevent="dropOnDate($event, day, true)">
+          <section
+            v-for="day in days"
+            :key="day"
+            class="day-shelf"
+            :class="{ 'is-hover': hoverZone === `shelf:${day}` }"
+            :aria-label="`${day} 时间待安排`"
+            @dragenter.prevent="enterZone($event, `shelf:${day}`)"
+            @dragover.prevent="enterZone($event, `shelf:${day}`)"
+            @dragleave="leaveZone($event, `shelf:${day}`)"
+            @drop.prevent="dropOnDate($event, day, true)"
+          >
             <strong>{{ weekday(day) }} · {{ dayHeading(day) }}</strong>
             <button v-for="exam in examsFor(day)" :key="`exam-${exam.id}`" class="month-exam" @click="$emit('edit-exam', exam)">考试 · {{ exam.subject }}</button>
-            <button v-for="task in tasksFor(day).filter(t => !t.start_time)" :key="task.id" class="calendar-task shelf-task" :style="taskColor(task)" :draggable="!task.is_done && !busy" :disabled="busy" :aria-label="taskLabel(task)" @dragstart="beginDrag($event, task)" @dragend="endDrag" @click="openTask(task)">{{ task.title }} · {{ task.estimated_minutes }} 分</button>
+            <div
+              v-for="task in tasksFor(day).filter(t => !t.start_time)"
+              :key="task.id"
+              role="button"
+              :tabindex="busy ? -1 : 0"
+              class="calendar-task shelf-task"
+              :class="{ disabled: busy }"
+              :style="taskColor(task)"
+              :draggable="!task.is_done && !busy"
+              :aria-disabled="busy ? 'true' : undefined"
+              :aria-label="taskLabel(task)"
+              @dragstart="beginDrag($event, task)"
+              @dragend="endDrag"
+              @click.stop="openTask(task)"
+              @keydown.enter.prevent="openTask(task)"
+              @keydown.space.prevent="openTask(task)"
+            >{{ task.title }} · {{ task.estimated_minutes }} 分</div>
             <span v-if="!examsFor(day).length && !tasksFor(day).some(t => !t.start_time)" class="shelf-empty">时间待安排区</span>
           </section>
         </div>
@@ -44,9 +93,38 @@
           <div class="axis-head">时刻</div>
           <div v-for="day in days" :key="`head-${day}`" class="day-heading" :class="{ today: day === today }"><span>{{ weekday(day) }}</span><strong>{{ dayHeading(day) }}</strong></div>
           <div class="time-axis"><span v-for="hour in 24" :key="hour" :style="{ top: `${(hour - 1) * 48}px` }">{{ minuteLabel((hour - 1) * 60) }}</span></div>
-          <section v-for="day in days" :key="day" class="time-column" :data-calendar-day="day" :aria-label="`${day} 固定时段`" @dragover.prevent="hoverTime($event, day)" @dragleave="hover = null" @drop.prevent="dropOnTime($event, day)">
+          <section
+            v-for="day in days"
+            :key="day"
+            class="time-column"
+            :class="{ 'is-hover': hover?.day === day }"
+            :data-calendar-day="day"
+            :aria-label="`${day} 固定时段`"
+            @dragenter.prevent="hoverTime($event, day)"
+            @dragover.prevent="hoverTime($event, day)"
+            @dragleave="leaveTime($event, day)"
+            @drop.prevent="dropOnTime($event, day)"
+          >
             <div v-if="hover?.day === day" class="drop-indicator" :style="{ top: `${hover.minute * 0.8}px` }">{{ minuteLabel(hover.minute) }}</div>
-            <button v-for="item in layoutTimedTasks(tasksFor(day))" :key="item.task.id" class="calendar-task timed-task" :class="{ done: item.task.is_done, compact: item.end - item.start < 75 }" :data-task-id="item.task.id" :style="{ ...taskColor(item.task), top: `${item.start * 0.8}px`, height: `${Math.max(12, (item.end - item.start) * 0.8)}px`, left: `calc(${item.lane / item.columns * 100}% + 2px)`, width: `calc(${100 / item.columns}% - 4px)` }" :draggable="!item.task.is_done && !busy" :disabled="busy" :aria-label="taskLabel(item.task)" :title="taskLabel(item.task)" @dragstart="beginDrag($event, item.task)" @dragend="endDrag" @click="openTask(item.task)"><time>{{ item.task.start_time }}–{{ item.task.end_time }}</time><b>{{ item.task.title }}</b><span>{{ subject(item.task) }}<template v-if="item.task.location"> · {{ item.task.location }}</template></span></button>
+            <div
+              v-for="item in layoutTimedTasks(tasksFor(day))"
+              :key="item.task.id"
+              role="button"
+              :tabindex="busy ? -1 : 0"
+              class="calendar-task timed-task"
+              :class="{ done: item.task.is_done, compact: item.end - item.start < 75, disabled: busy }"
+              :data-task-id="item.task.id"
+              :style="{ ...taskColor(item.task), top: `${item.start * 0.8}px`, height: `${Math.max(12, (item.end - item.start) * 0.8)}px`, left: `calc(${item.lane / item.columns * 100}% + 2px)`, width: `calc(${100 / item.columns}% - 4px)` }"
+              :draggable="!item.task.is_done && !busy"
+              :aria-disabled="busy ? 'true' : undefined"
+              :aria-label="taskLabel(item.task)"
+              :title="taskLabel(item.task)"
+              @dragstart="beginDrag($event, item.task)"
+              @dragend="endDrag"
+              @click.stop="openTask(item.task)"
+              @keydown.enter.prevent="openTask(item.task)"
+              @keydown.space.prevent="openTask(item.task)"
+            ><time>{{ item.task.start_time }}–{{ item.task.end_time }}</time><b>{{ item.task.title }}</b><span>{{ subject(item.task) }}<template v-if="item.task.location"> · {{ item.task.location }}</template></span></div>
           </section>
         </div>
       </div>
@@ -79,6 +157,7 @@ import TaskSources from './TaskSources.vue'
 const props = defineProps({ tasks: { type: Array, required: true }, exams: { type: Array, required: true }, today: { type: String, required: true }, busy: Boolean, loading: Boolean, feedback: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['move', 'edit', 'edit-exam', 'create', 'clear-feedback'])
 const mode = ref('week'), anchor = ref(props.today), examFilter = ref(0), scrollArea = ref(null), hover = ref(null), dragging = ref(null)
+const dragActive = ref(false), hoverZone = ref('')
 const days = computed(() => calendarDays(anchor.value, mode.value))
 const visibleTasks = computed(() => props.tasks.filter(t => days.value.includes(t.plan_date) && (!examFilter.value || t.exam_id === examFilter.value)))
 const visibleExams = computed(() => props.exams.filter(e => days.value.includes(e.exam_date) && (!examFilter.value || e.id === examFilter.value)))
@@ -102,24 +181,73 @@ function beginDrag(event, task) {
   dragOriginY = event.clientY; dragClock = task.start_time || null
   dragOffset = task.start_time ? event.clientY - event.currentTarget.getBoundingClientRect().top : 0
   dragging.value = moveProposal(task, task.plan_date)
-  event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(task.id))
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(task.id))
+  }
+  requestAnimationFrame(() => { if (dragging.value) dragActive.value = true })
 }
-function endDrag() { hover.value = null; dragging.value = null; lastDrag = Date.now() }
-function proposalFor(day, start) {
-  const original = dragging.value
-  if (!original || props.busy) return null
+function endDrag() { hover.value = null; hoverZone.value = ''; dragActive.value = false; dragging.value = null; lastDrag = Date.now() }
+function proposalFor(day, start, event) {
+  if (props.busy) return null
+  let original = dragging.value
+  if (!original) {
+    const id = Number(event?.dataTransfer?.getData('text/plain'))
+    const task = Number.isFinite(id) ? props.tasks.find(t => t.id === id) : null
+    if (task && !task.is_done) original = moveProposal(task, day, start)
+  }
+  if (!original) return null
   const proposal = { ...original, plan_date: day }
   if (start !== undefined) proposal.start_time = start
   return proposal
 }
-function dropOnDate(event, day, clearTime = false) { const proposal = proposalFor(day, clearTime ? null : undefined); if (proposal) emit('move', proposal); endDrag() }
-function allowDrop(event) { if (dragging.value && !props.busy) event.dataTransfer.dropEffect = 'move' }
-function hoverTime(event, day) { allowDrop(event); if (dragging.value && !props.busy) hover.value = { day, minute: dropMinute(event.clientY-event.currentTarget.getBoundingClientRect().top, event.currentTarget.clientHeight, dragClock, dragOffset, event.clientY-dragOriginY) } }
-function dropOnTime(event, day) { hoverTime(event, day); const proposal = proposalFor(day, hover.value ? minuteLabel(hover.value.minute) : undefined); if (proposal) emit('move', proposal); endDrag() }
+function allowDrop(event) {
+  if (!props.busy && event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+}
+function enterZone(event, zone) {
+  allowDrop(event)
+  if (dragging.value && !props.busy) hoverZone.value = zone
+}
+function leaveZone(event, zone) {
+  if (event.currentTarget.contains(event.relatedTarget)) return
+  if (hoverZone.value === zone) hoverZone.value = ''
+}
+function dropOnDate(event, day, clearTime = false) {
+  const proposal = proposalFor(day, clearTime ? null : undefined, event)
+  if (proposal) emit('move', proposal)
+  endDrag()
+}
+function hoverTime(event, day) {
+  allowDrop(event)
+  if (dragging.value && !props.busy) {
+    hover.value = {
+      day,
+      minute: dropMinute(
+        event.clientY - event.currentTarget.getBoundingClientRect().top,
+        event.currentTarget.clientHeight,
+        dragClock,
+        dragOffset,
+        event.clientY - dragOriginY,
+      ),
+    }
+  }
+}
+function leaveTime(event, day) {
+  if (event.currentTarget.contains(event.relatedTarget)) return
+  if (hover.value?.day === day) hover.value = null
+}
+function dropOnTime(event, day) {
+  hoverTime(event, day)
+  const proposal = proposalFor(day, hover.value ? minuteLabel(hover.value.minute) : undefined, event)
+  if (proposal) emit('move', proposal)
+  endDrag()
+}
 const adjustVisible = ref(false), adjustTask = ref(null), adjust = reactive({ date: '', time: '', timed: false, fingerprint: '' })
-const adjustDraft = useDialogDraft(adjust,adjustVisible,computed(() => props.busy),'任务移动')
+const adjustDraft = useDialogDraft(adjust, adjustVisible, computed(() => props.busy), '任务移动')
 function openTask(task) {
-  if (Date.now() - lastDrag < 250) return
+  if (props.busy || Date.now() - lastDrag < 250) return
   emit('clear-feedback')
   if (task.is_done) { emit('edit', task); return }
   adjustTask.value = task; Object.assign(adjust, { date: task.plan_date, time: task.start_time || '09:00', timed: !!task.start_time, fingerprint: moveProposal(task, task.plan_date).fingerprint }); adjustVisible.value = true
@@ -129,7 +257,7 @@ function submitAdjustment() {
   emit('move', { task_id: adjustTask.value.id, plan_date: adjust.date, fingerprint: adjust.fingerprint, start_time: adjust.timed ? adjust.time : null })
 }
 watch(() => props.feedback, feedback => { if (feedback.status === 'success' && feedback.task_id === adjustTask.value?.id) adjustVisible.value = false })
-async function scrollToDaytime() { await nextTick(); if (scrollArea.value) scrollArea.value.scrollTop = 8*48 }
+async function scrollToDaytime() { await nextTick(); if (scrollArea.value) scrollArea.value.scrollTop = 8 * 48 }
 watch(mode, scrollToDaytime); onMounted(scrollToDaytime)
 </script>
 
@@ -143,7 +271,17 @@ watch(mode, scrollToDaytime); onMounted(scrollToDaytime)
 .calendar-hint, .calendar-footnote { color: var(--text-low); font-size: 12px; line-height: 1.7; }.calendar-hint { margin-left: auto; }.calendar-footnote { padding: 0 18px; margin: 12px 0; }
 .date-only-panel { border-top: 1px solid var(--line); }.section-label { padding: 11px 18px; font-size: 12px; font-weight: 600; }.section-label span { font-weight: 400; color: var(--text-low); margin-left: 10px; }
 .day-shelves { display: grid; grid-template-columns: 1fr; max-height: 220px; overflow: auto; }.day-shelves.week { grid-template-columns: repeat(7, minmax(116px, 1fr)); }.date-only-panel { overflow-x: auto; }.day-shelf { padding: 8px; min-height: 60px; border-right: 1px solid var(--line); }.day-shelf > strong { font-size: 11px; color: var(--text-mid); }.shelf-empty { display: block; margin-top: 8px; color: var(--text-low); font-size: 11px; }
-.calendar-task, .month-exam { font: inherit; text-align: left; border-radius: 4px; cursor: pointer; }.calendar-task { background: var(--course-soft); border: 1px solid transparent; border-left: 3px solid var(--course-color); color: var(--ink-1); overflow: hidden; }.calendar-task:hover { border-color: var(--course-color); }.calendar-task:focus-visible, .month-exam:focus-visible, .more-tasks:focus-visible { outline: 2px solid var(--coral); outline-offset: 2px; }.calendar-task[draggable=true] { cursor: grab; user-select: none; } .calendar-task > * { pointer-events: none; }.calendar-task:active[draggable=true] { cursor: grabbing; }.calendar-task:disabled { opacity: .6; cursor: wait; }
+.calendar-task, .month-exam { font: inherit; text-align: left; border-radius: 4px; cursor: pointer; box-sizing: border-box; }
+.calendar-task { background: var(--course-soft); border: 1px solid transparent; border-left: 3px solid var(--course-color); color: var(--ink-1); overflow: hidden; }
+.calendar-task:hover { border-color: var(--course-color); }
+.calendar-task:focus-visible, .month-exam:focus-visible, .more-tasks:focus-visible { outline: 2px solid var(--coral); outline-offset: 2px; }
+.calendar-task[draggable="true"] { cursor: grab; user-select: none; -webkit-user-select: none; -webkit-user-drag: element; }
+.calendar-task > * { pointer-events: none; }
+.calendar-task:active[draggable="true"] { cursor: grabbing; }
+.calendar-task.disabled { opacity: .6; cursor: wait; pointer-events: none; }
+.study-calendar.is-dragging .calendar-task { pointer-events: none; }
+.study-calendar.is-dragging .timed-task:hover { min-height: unset; z-index: 1; }
+.time-column.is-hover, .day-shelf.is-hover, .month-cell.is-hover { background-color: var(--coral-soft); }
 .shelf-task { display: block; width: 100%; margin-top: 5px; padding: 5px; font-size: 11px; line-height: 1.5; }.month-exam { display: block; background: var(--bg-page); border: 1px solid var(--ink-1); padding: 3px 5px; margin-top: 5px; font-size: 11px; width: 100%; color: var(--text-hi); }
 .timeline-scroll { height: min(620px, 68vh); min-height: 320px; overflow: auto; border-top: 1px solid var(--line); overscroll-behavior: contain; }.timeline { display: grid; grid-template-columns: 52px repeat(var(--day-count), minmax(0, 1fr)); min-width: 330px; }.timeline.week { min-width: 865px; }
 .axis-head, .day-heading { position: sticky; top: 0; z-index: 3; padding: 10px 6px; background: var(--bg-card); border-bottom: 1px solid var(--ink-1); font-size: 11px; }.axis-head { left: 0; z-index: 4; color: var(--text-low); }.day-heading { display: flex; gap: 5px; flex-wrap: wrap; justify-content: center; }.day-heading strong { font-variant-numeric: tabular-nums; }.day-heading.today { color: var(--coral); }

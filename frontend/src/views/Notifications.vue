@@ -6,9 +6,9 @@
         <h1>
           通知中心 <span>{{ store.unread }} 条未读</span>
         </h1>
-        <p>打开页面时检查到期提醒，也可以在这里手动刷新。</p>
+        <p>页面打开期间会自动检查到期提醒，也可以在这里手动刷新。</p>
       </div>
-      <el-button :loading="loading" @click="load(true)"
+      <el-button :loading="loading" @click="load(true, { force: true })"
         ><el-icon><Refresh /></el-icon>&nbsp;检查提醒</el-button
       >
     </header>
@@ -165,7 +165,7 @@
           </p>
         </div>
         <p class="delivery-note">
-          仅站内提醒。网页关闭期间不会主动推送；下次打开时检查仍有效的事项。默认不会为新事项自动开启提醒。
+          仅站内提醒。页面打开期间会自动检查到期提醒；网页关闭期间不会主动推送，下次打开时检查仍有效的事项。默认不会为新事项自动开启提醒。
         </p>
       </aside>
     </div>
@@ -179,7 +179,7 @@
 </template>
 <script setup>
 import { usePendingWork } from '../composables/usePendingWork'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import ReminderDialog from '../components/ReminderDialog.vue'
@@ -215,11 +215,11 @@ const targets = computed(() =>
         (t) => !t.is_done && exams.value.some((e) => e.id === t.exam_id),
       ),
 )
-async function load(check = false) {
+async function load(check = false, { force = check } = {}) {
   loading.value = true
   error.value = ''
   try {
-    await store.refresh(check)
+    await store.refresh(check, { force })
     if (store.error) throw new Error(store.error)
     const result = await notifications.list({
       page: page.value,
@@ -283,7 +283,7 @@ async function savePrefs() {
   savingPrefs.value = true
   try {
     Object.assign(prefs, await notifications.savePreferences({ ...prefs }))
-    await load(true)
+    await load(true, { force: true })
   } catch {
     ready.value = false
     error.value = '开关保存失败，请刷新页面重新读取设置'
@@ -293,8 +293,14 @@ async function savePrefs() {
   }
 }
 usePendingWork(() => ({busy:[busy.value && '通知操作',savingPrefs.value && '提醒偏好保存'].filter(Boolean)}))
+watch(
+  () => store.lastCreatedAt,
+  (ts) => {
+    if (ts && !loading.value) load(false)
+  },
+)
 onMounted(async () => {
-  await load(true)
+  await load(true, { force: false })
   try {
     const result = await Promise.all([
       notifications.preferences(),

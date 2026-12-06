@@ -150,7 +150,7 @@ async def _post_with_deadline(url, body, headers, timeout=None):
             raise
 
 
-def _content(system_prompt, messages, max_tokens=None, *, json_mode=False, timeout=None):
+def _content(system_prompt, messages, max_tokens=None, *, json_mode=False, timeout=None, thinking=None):
     if not settings.DEEPSEEK_API_KEY.strip():
         raise LLMError("未配置 DEEPSEEK_API_KEY，请在 backend/.env 中填写，或保持 LLM_MOCK=true")
 
@@ -173,7 +173,10 @@ def _content(system_prompt, messages, max_tokens=None, *, json_mode=False, timeo
         provider_host = None
     if (provider_host == 'api.deepseek.com'
             and settings.DEEPSEEK_MODEL.startswith(('deepseek-flash', 'deepseek-v4-'))):
-        body['thinking'] = {'type': 'enabled'}
+        if thinking is False:
+            body['thinking'] = {'type': 'disabled'}
+        else:
+            body['thinking'] = {'type': 'enabled'}
     if json_mode:
         body['response_format'] = {'type':'json_object'}
     from .model_usage import reserve_call
@@ -216,9 +219,9 @@ def _content(system_prompt, messages, max_tokens=None, *, json_mode=False, timeo
         raise LLMError('大模型响应格式不正确，请重试') from exc
 
 
-def chat_json(system_prompt: str, user_prompt: str, max_tokens: int | None = None, *, timeout=None) -> dict:
+def chat_json(system_prompt: str, user_prompt: str, max_tokens: int | None = None, *, timeout=None, thinking: bool | None = None) -> dict:
     """真实HTTP调用；JSON必须是对象，数组/无效内容由调用方按原策略重试。"""
-    content = _content(system_prompt,[{'role':'user','content':user_prompt}],max_tokens,json_mode=True,timeout=timeout)
+    content = _content(system_prompt,[{'role':'user','content':user_prompt}],max_tokens,json_mode=True,timeout=timeout,thinking=thinking)
     def finite_number(value):
         number=float(value)
         if not math.isfinite(number):

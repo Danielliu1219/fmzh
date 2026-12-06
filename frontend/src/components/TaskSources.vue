@@ -69,10 +69,65 @@ async function toggleSource(){
 </script>
 
 <style scoped>
-.source-shortcut { padding: 10px 14px; border-left: 3px solid var(--coral); background: var(--coral-soft); border-radius: 0 6px 6px 0; }
-.source-file { display: block; color: var(--ink-2); font-size: 12px; }
-.source-location { display: block; margin-top: 3px; font-size: 14px; color: var(--coral-deep); }
-.source-shortcut .source-topic { margin-top: 5px; color: var(--ink-1); font-size: 12px; }
+.task-sources { margin: 10px 0; min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.7; }
+.source-shortcut {
+  margin: 8px 0;
+  padding: 10px 14px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border-left: 3px solid var(--coral);
+  background: var(--coral-soft);
+  border-radius: 0 6px 6px 0;
+}
+.source-file { display: block; color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; word-break: break-word; }
+.source-location { display: block; margin-top: 3px; font-size: 14px; color: var(--coral-deep); overflow-wrap: anywhere; word-break: break-word; }
+.source-shortcut .source-topic { margin-top: 5px; color: var(--ink-1); font-size: 12px; overflow-wrap: anywhere; word-break: break-word; }
 .source-shortcut button:focus-visible { outline: 2px solid var(--coral-deep); outline-offset: 3px; }
-.task-sources {margin:10px 0;min-width:0;font-size:13px;line-height:1.7}.source-shortcut {margin:8px 0}.source-shortcut button,.browse-source {border:0;background:none;padding:0;color:var(--coral);cursor:pointer;text-align:left;font:inherit;overflow-wrap:anywhere}.source-shortcut small {display:block;color:var(--ink-3);font-size:11px}.browse-source {color:var(--ink-2);text-decoration:underline;text-underline-offset:4px}.source-status {font-size:12px;color:var(--ink-3)}.source-filters {display:flex;gap:12px;flex-wrap:wrap;margin:18px 0}.source-filters .el-input {flex:1;min-width:200px}.source-filters .el-select {width:170px}.source-list {list-style:none;padding:0}.source-list li {border-bottom:1px solid var(--line)}.source-list button {border:0;background:none;width:100%;text-align:left;padding:16px 0;cursor:pointer;color:var(--ink-1);font:inherit}.source-list strong,.source-list span,.source-list small {display:block;overflow-wrap:anywhere}.source-list span {margin:6px 0;color:var(--ink-2);font-size:13px}.source-list small {color:var(--ink-3);font-size:12px}
+.source-shortcut button {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--coral);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.source-shortcut small { display: block; color: var(--ink-3); font-size: 11px; overflow-wrap: anywhere; word-break: break-word; }
+.browse-source {
+  display: inline-block;
+  max-width: 100%;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.source-status { font-size: 12px; color: var(--ink-3); }
+.source-filters { display: flex; gap: 12px; flex-wrap: wrap; margin: 18px 0; }
+.source-filters .el-input { flex: 1; min-width: 200px; }
+.source-filters .el-select { width: 170px; }
+.source-list { list-style: none; padding: 0; }
+.source-list li { border-bottom: 1px solid var(--line); }
+.source-list button { border: 0; background: none; width: 100%; text-align: left; padding: 16px 0; cursor: pointer; color: var(--ink-1); font: inherit; }
+.source-list strong, .source-list span, .source-list small { display: block; overflow-wrap: anywhere; }
+.source-list span { margin: 6px 0; color: var(--ink-2); font-size: 13px; }
+.source-list small { color: var(--ink-3); font-size: 12px; }
+@media (max-width: 480px) {
+  .source-filters .el-input { min-width: 0; width: 100%; }
+  .source-filters .el-select { width: 100%; }
+}
 </style>

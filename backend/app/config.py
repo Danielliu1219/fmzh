@@ -36,8 +36,9 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
-    # 不发送项目级输出Token上限，保留思考模式；实际限制由模型平台决定。
-    LLM_ANALYSIS_TIMEOUT_SECONDS: int = Field(420, ge=60, le=900)
+    # 不发送项目级输出Token上限，默认保留思考模式；结构化分析按请求关闭思考以控时。
+    LLM_ANALYSIS_TIMEOUT_SECONDS: int = Field(60, ge=5, le=60)
+    LLM_DAILY_LIMIT: int = Field(50, ge=0, le=10000)  # 0 表示不限制；默认每账号每自然日（北京时间）50 次
 
 
 settings = Settings()

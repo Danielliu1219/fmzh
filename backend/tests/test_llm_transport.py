@@ -193,6 +193,34 @@ class LlmTransportTests(unittest.TestCase):
         self.assertIn('available_days',result['missing_fields'])
         self.assertIn('daily_hours',result['missing_fields'])
 
+    def test_compact_analysis_restores_dates_sources_and_persisted_tasks(self):
+        data = json.loads(self.result())
+        del data['course']
+        for plan in data['review_plan']:
+            del plan['date']
+            plan['source_ids'] = ['S1', 'S2', 'S1']
+        data['knowledge_points'][0]['source_ids'] = ['S1']
+        self.upstream.add(json.dumps(data, ensure_ascii=False))
+        response = self.call('POST', '/ai/analyze', {'exam_id': 1})
+        result = response['result']
+        self.assertEqual(result['course'], '数学')
+        self.assertTrue(response['scheduling']['applied'])
+        point = result['knowledge_points'][0]
+        self.assertEqual(len(point['source_ids']), 1)
+        self.assertTrue(point['source_ids'][0].startswith('m'))
+        self.assertIn('《测试资料》', point['recommend_reason'])
+        for plan in result['review_plan']:
+            self.assertEqual(plan['date'], (ai.beijing_day() + timedelta(days=plan['day'] - 1)).isoformat())
+            self.assertEqual(plan['source_ids'], point['source_ids'])
+            self.assertIn('《测试资料》', plan['detail'])
+            self.assertEqual(plan['estimated_minutes'], sum(a['minutes'] for a in plan['activities']))
+        with Session(self.engine) as db:
+            tasks = db.query(Task).filter_by(analysis_id=response['id']).all()
+            self.assertTrue(tasks)
+            for task in tasks:
+                self.assertEqual(task.source_ids, point['source_ids'])
+                self.assertNotIn('分钟：', task.detail)
+
     def test_analysis_two_failures_keep_all_existing_data(self):
         before=self.state()
         self.upstream.add('{bad');self.upstream.add('[]')
@@ -293,6 +321,87 @@ class LlmTransportTests(unittest.TestCase):
                 self.assertEqual(llm_client.chat_json('fixed JSON system', 'question'), {'ok': True})
             self.assertEqual(post.call_args.args[1]['thinking'], {'type': 'enabled'})
         self.assertEqual(self.upstream.requests, [])
+
+    def test_deepseek_flash_disables_thinking_for_structured_analysis(self):
+        response = httpx.Response(200, json=envelope('{"ok":true}'), request=httpx.Request('POST', 'https://api.deepseek.com/chat/completions'))
+        with patch.object(llm_client, '_post_with_deadline', new_callable=AsyncMock, return_value=response) as post:
+            with patch.object(settings, 'DEEPSEEK_BASE_URL', 'https://api.deepseek.com'), patch.object(settings, 'DEEPSEEK_MODEL', 'deepseek-flash'):
+                self.assertEqual(llm_client.chat_json('fixed JSON system', 'question', thinking=False), {'ok': True})
+            self.assertEqual(post.call_args.args[1]['thinking'], {'type': 'disabled'})
+        analysis_resp = httpx.Response(200, json=envelope(self.result()), request=httpx.Request('POST', 'https://api.deepseek.com/chat/completions'))
+        with patch.object(llm_client, '_post_with_deadline', new_callable=AsyncMock, return_value=analysis_resp) as post:
+            with patch.object(settings, 'DEEPSEEK_BASE_URL', 'https://api.deepseek.com'), patch.object(settings, 'DEEPSEEK_MODEL', 'deepseek-flash'):
+                self.call('POST', '/ai/analyze', {'exam_id': 1})
+            self.assertEqual(post.call_args.args[1]['thinking'], {'type': 'disabled'})
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_analysis_timeout_default_is_60s_and_exposed_in_limits(self):
+        from app.routers import jobs
+        self.client.app.include_router(jobs.router, prefix='/api/ai')
+        self.assertEqual(settings.LLM_ANALYSIS_TIMEOUT_SECONDS, 60)
+        limits_data = self.call('GET', '/ai/limits')
+        self.assertEqual(limits_data['analysis_timeout_seconds'], 60)
+
+    def test_normalize_analysis_payload_tolerates_benign_quirks_and_rejects_broken(self):
+        from pydantic import ValidationError
+        from app.schemas.schemas import GeneratedAnalysis
+        from app.services.quizzes import prepare_questions
+
+        quirky = {
+            'summary': '聚焦极限与积分核心计算。',
+            'knowledge_points': [
+                {'name': ' 极限与连续 ', 'weight': '85%', 'importance': '高', 'recommend_reason': '高频', 'source': '老师重点',
+                 'source_ids': [f'S{i}' for i in range(1, 12)], 'citations': [{'material_id': '1', 'quote': '极限'}, {'bad': True}]},
+                {'name': '极限与连续', 'weight': 0.5, 'importance': 'low'},  # duplicate KP name
+                {'name': '积分计算', 'weight': 0.7, 'importance': ''},
+            ],
+            'exam_focus': [
+                {'content': '洛必达法则', 'level': '必考', 'basis': '历年常考', 'source': '历年题', 'frequency': '3'},
+            ],
+            'question_types': [
+                {'type': '计算题', 'count': 6, 'frequency': 6, 'basis': '共6道', 'source': '历年题'},
+                {'type': '选择题', 'count': 4, 'frequency': 40, 'basis': '占40%', 'source': '历年题'},
+            ],
+            'review_plan': [
+                {'day': 1.0, 'title': '极限专项', 'knowledge_point': '极限与连续（基础）', 'estimated_minutes': 45.0, 'priority': '高',
+                 'detail': '梳理公式', 'source_ids': [f'S{i}' for i in range(1, 11)]},
+                {'day': 2, 'title': '综合梳理', 'knowledge_point': '不存在的章节', 'estimated_minutes': 30, 'priority': 2, 'detail': '复盘'},
+            ],
+            'quiz': [
+                {'kind': '判断题', 'question': '极限唯一吗？', 'options': ['A. 正确', 'B. 错误'], 'answer': True, 'analysis': None, 'knowledge_point': '极限与连续'},
+                {'kind': '多选题', 'question': '选A和B', 'options': ['A. 1', 'B. 2', 'C. 3'], 'answer': ['A', 'B'], 'analysis': '选AB'},
+                {'kind': '填空', 'question': '1+1=?', 'answer': 2, 'accepted_answers': '2'},
+            ],
+        }
+        normalized = ai._normalize_analysis_payload(quirky, '高等数学')
+        validated = GeneratedAnalysis.model_validate(normalized)
+        prepared = prepare_questions([q.model_dump() for q in validated.quiz])
+        self.assertEqual(len(validated.knowledge_points), 2)
+        self.assertAlmostEqual(validated.knowledge_points[0].weight, 0.85)
+        self.assertEqual(validated.knowledge_points[0].importance, 'high')
+        self.assertEqual(len(validated.knowledge_points[0].source_ids), 8)
+        self.assertEqual(len(validated.knowledge_points[0].citations), 1)
+        self.assertEqual(validated.question_types[0].frequency, 0.6)
+        self.assertEqual(validated.question_types[1].frequency, 0.4)
+        self.assertEqual(validated.review_plan[0].knowledge_point, '极限与连续')
+        self.assertEqual(validated.review_plan[1].knowledge_point, '')
+        self.assertEqual(len(validated.review_plan[0].source_ids), 8)
+        self.assertEqual(prepared[0]['answer'], 'true')
+        self.assertEqual(prepared[1]['answer'], ['A', 'B'])
+        self.assertEqual(prepared[2]['answer'], '2')
+
+        # Genuinely broken payloads must still be rejected
+        base = json.loads(self.result())
+        for broken in [
+            {**base, 'summary': '   '},
+            {**base, 'review_plan': []},
+            {**base, 'review_plan': [{**base['review_plan'][0], 'estimated_minutes': -1}]},
+            {**base, 'knowledge_points': [{**base['knowledge_points'][0], 'weight': 999}]},
+            {**base, 'review_plan': [{**base['review_plan'][0], 'date': 'invalid'}]},
+        ]:
+            with self.subTest(broken=broken):
+                with self.assertRaises(ValidationError):
+                    GeneratedAnalysis.model_validate(ai._normalize_analysis_payload(broken, '高等数学'))
 
     def test_custom_total_deadline_still_stops_heartbeat_stream(self):
         self.upstream.add('{"ok":true}', heartbeats=30)

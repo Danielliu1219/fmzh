@@ -99,6 +99,32 @@ def check_due(db, user_id, now=None):
     return created
 
 
+def next_due_at(db, user_id, now=None):
+    now = now or utcnow()
+    prefs = preference(db, user_id)
+    if not prefs['enabled']:
+        return None
+    today = now.replace(tzinfo=timezone.utc).astimezone(BEIJING).date()
+    earliest = None
+    for rule in db.query(Reminder).filter_by(user_id=user_id, enabled=True).all():
+        if not prefs[f'{rule.target_type}_enabled']:
+            continue
+        try:
+            row = target(db, user_id, rule.target_type, rule.target_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            continue
+        if row.created_at != rule.target_created_at:
+            continue
+        if (rule.target_type == 'task' and row.is_done) or (rule.target_type == 'exam' and row.exam_date < today):
+            continue
+        due = due_time(row, rule.target_type, rule.event_time, rule.advance_minutes)
+        if due > now and (earliest is None or due < earliest):
+            earliest = due
+    return iso(earliest) if earliest is not None else None
+
+
 def notification_data(db, user_id, row):
     available = False
     try:

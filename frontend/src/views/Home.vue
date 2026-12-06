@@ -21,7 +21,7 @@
           ><el-option label="日常复习" value="normal" /><el-option
             label="多任务 · 40 项"
             value="busy" /><el-option label="新用户" value="new" /></el-select>
-        <el-button :loading="refreshing" :disabled="loading" text @click="load"
+        <el-button :loading="refreshing" :disabled="loading" text @click="load(true)"
           ><el-icon><Refresh /></el-icon>&nbsp;刷新数据</el-button
         >
       </div>
@@ -31,7 +31,7 @@
         <strong>{{ notices.error || (notices.loading ? '正在检查提醒' : notices.unread ? `${notices.unread} 条未读提醒` : '当前没有未读通知') }}</strong>
         <p v-if="!notices.error">{{ notices.unread ? notices.preview.map(n => n.title).join('；') : notices.enabled ? '查看通知历史，或为考试与复习任务设置提醒。' : '提醒已暂停，可在通知中心重新开启。' }}</p>
       </div>
-      <el-button v-if="notices.error" text @click="notices.refresh()">重试</el-button>
+      <el-button v-if="notices.error" text @click="notices.refresh(true, { force: true })">重试</el-button>
       <router-link to="/notifications">{{ notices.unread ? '查看通知 ↗' : '打开通知中心 ↗' }}</router-link>
     </aside>
     <div v-if="loading" class="loading-desk" aria-label="正在加载学习进度">
@@ -386,7 +386,7 @@
       </p>
       <section class="guide-replay" aria-label="重新查看教程">
         <div><h2>需要再熟悉一下复习流程？</h2><p>从录入考试到每天专注，随时可以重新走一遍。</p></div>
-        <el-button @click="startGuide">重新查看新手教程 <span aria-hidden="true">↗</span></el-button>
+        <el-button @click="startGuide('tour')">重新查看新手教程 <span aria-hidden="true">↗</span></el-button>
       </section>
       <el-dialog
         v-model="planningVisible"
@@ -601,7 +601,7 @@
         </template>
       </el-dialog>
     </template>
-    <OnboardingTour v-model="guideVisible" @closed="finishGuide" />
+    <OnboardingTour v-model="guideVisible" :mode="guideMode" @closed="finishGuide" @start-tour="startGuide('tour')" />
   </div>
 </template>
 
@@ -718,6 +718,7 @@ const selectedTask = computed(
   () => tasks.value.find((t) => t.id === selectedTaskId.value) || null,
 )
 const guideVisible = ref(false)
+const guideMode = ref('compact')
 let guideAutoChecked = false
 const guideKey = () => ['fmzh_onboarding_v2', userStore.user?.id || 'preview', userStore.user?.created_at || userStore.user?.username || 'demo'].join(':')
 const guideDismissed = () => {
@@ -727,18 +728,24 @@ const guideDismissed = () => {
     return false
   }
 }
-const startGuide = () => {
-  window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+const startGuide = (mode = 'tour') => {
+  guideMode.value = mode
+  if (mode === 'tour') {
+    window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+  }
   guideVisible.value = true
 }
 const finishGuide = async () => {
+  const closedMode = guideMode.value
   guideVisible.value = false
   try {
     localStorage.setItem(guideKey(), 'completed')
   } catch {}
-  await nextTick()
-  window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
-  document.querySelector('.hero h1')?.focus({ preventScroll: true })
+  if (closedMode === 'tour') {
+    await nextTick()
+    window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+    document.querySelector('.hero h1')?.focus({ preventScroll: true })
+  }
 }
 const mockScenario = ref(mockStudySession.scenario)
 const planningVisible = ref(false),
@@ -1082,9 +1089,9 @@ const refreshFeatures = async () => {
   if (request === featureRequest) applyFeatures(results)
 }
 
-const load = async () => {
+const load = async (manualRefresh = false) => {
   if (refreshing.value) return
-  notices.refresh()
+  if (manualRefresh === true) notices.refresh(true, { force: true })
   if (!tasks.value.length && !exams.value.length) loading.value = true
   refreshing.value = true
   error.value = ''
@@ -1148,7 +1155,8 @@ const load = async () => {
     )
   if (!error.value && !guideAutoChecked) {
     guideAutoChecked = true
-    if (!guideDismissed()) startGuide()
+    const isMobileViewport = window.matchMedia('(max-width: 768px)').matches
+    if (!guideDismissed() && !isMobileViewport) startGuide('compact')
   }
   if (route.hash === '#board' && !guideVisible.value) goStep('#board')
 }
@@ -1511,6 +1519,7 @@ onBeforeUnmount(() => {
   position: relative;
   overflow: hidden;
   background: var(--ink-1);
+  color: var(--bg-card);
   border: 1px solid var(--ink-1);
   border-radius: 18px;
   padding: 38px 40px;
@@ -2441,28 +2450,38 @@ onBeforeUnmount(() => {
   margin-top: 22px;
 }
 .cover-progress :deep(.progress-ring) {
-  width: 66px;
-  height: 66px;
+  width: 68px;
+  height: 68px;
+  flex-shrink: 0;
+  --ring-track: rgba(248, 245, 236, 0.2);
+  --ring-color: var(--coral-bright);
+  --ring-text: var(--bg-card);
 }
 .cover-progress strong {
-  font-family: 'Space Grotesk';
-  font-size: 19px;
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
   line-height: 1;
+  color: var(--bg-card);
 }
 .cover-progress strong small {
-  font-size: 10px;
+  font-size: 9px;
+  color: #dfdfcd;
 }
 .cover-progress > span {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 .cover-progress > span b {
-  font-size: 12px;
+  font-size: 13px;
+  color: var(--bg-card);
 }
 .cover-progress > span small {
-  font-size: 10px;
-  color: var(--ink-3);
+  font-size: 11px;
+  color: #bec6b9;
 }
 .workspace-focus {
   padding: 0;
@@ -2601,8 +2620,11 @@ onBeforeUnmount(() => {
     order: 3;
   }
   .cover-progress :deep(.progress-ring) {
-    width: 58px;
-    height: 58px;
+    width: 60px;
+    height: 60px;
+  }
+  .cover-progress strong {
+    font-size: 13px;
   }
   .workspace-focus .focus-clock {
     font-size: 50px;

@@ -66,7 +66,13 @@ def save_reminder(kind: Literal['exam', 'task'], target_id: int, payload: Remind
 
 @router.post('/check')
 def check(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return {'created': service.check_due(db, user.id)}
+    now = service.utcnow()
+    created = service.check_due(db, user.id, now=now)
+    return {
+        'created': created,
+        'next_due_at': service.next_due_at(db, user.id, now=now),
+        'server_now': service.iso(now),
+    }
 
 
 @router.get('')

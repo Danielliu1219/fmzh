@@ -6,10 +6,15 @@
 LLM_MOCK=true 时使用 prompts.py 中的 Mock 实现，无需 API Key。
 """
 from ..services.pressure import beijing_day
+import copy
 import json
+import logging
+import math
+import re
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from fractions import Fraction
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import ValidationError
@@ -64,9 +69,10 @@ from ..services.study_cards import build_cards, build_mindmap
 from ..services.source_evidence import attach_references, references_for, excerpt_for, item_title
 from ..services.study_sources import build_context, attach_study_sources, material_units, display_analysis
 from ..utils.security import get_current_user
-from ..services.model_usage import metered
+from ..services.model_usage import metered, reserve_call
 
 router = APIRouter()
+logger = logging.getLogger('uvicorn.error.ai')
 
 # 画像必填字段：缺任何一个都需要前端提示补全
 PROFILE_REQUIRED = ["target", "learning_status", "available_days", "daily_hours"]
@@ -246,6 +252,7 @@ def create_profile(
     db.rollback()  # 仅短暂锁定输入快照，等待模型时释放数据库写锁。
     try:
         if settings.LLM_MOCK:
+            reserve_call()
             data = prompts.mock_extract_profile(raw_text)
         else:
             data = retry_once(chat_json,
@@ -322,11 +329,13 @@ def complete_profile(payload: ProfileComplete, user: User = Depends(get_current_
     return saved_profile(payload.exam_id, user, db)
 
 
-@router.get("/profile/{exam_id}", response_model=ProfileOut, summary="读取本科已保存画像，供重新描述与调整目标")
-def saved_profile(exam_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@router.get("/profile/{exam_id}", response_model=Optional[ProfileOut], summary="读取本科已保存画像，供重新描述与调整目标")
+def saved_profile(exam_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db), allow_empty: bool = False):
     _get_own_exam(db, user, exam_id)
     profile = db.query(UserProfile).filter(UserProfile.user_id == user.id, UserProfile.exam_id == exam_id).order_by(UserProfile.id.desc()).first()
     if profile is None:
+        if allow_empty:
+            return None
         raise HTTPException(status_code=404, detail="该科目还没有学习画像")
     return ProfileOut(
         exam_id=exam_id, raw_text=profile.raw_text or "", target=profile.target,
@@ -336,6 +345,317 @@ def saved_profile(exam_id: int, user: User = Depends(get_current_user), db: Sess
         output_need=json.loads(profile.output_need or "[]"), is_complete=profile.is_complete,
         missing_fields=json.loads(profile.missing_fields or "[]"),
     )
+
+
+_IMPORTANCE_MAP = {
+    "高": "high",
+    "重要": "high",
+    "核心": "high",
+    "中": "medium",
+    "中等": "medium",
+    "低": "low",
+    "一般": "low",
+}
+_LEVEL_MAP = {
+    "必考": "must",
+    "高频": "must",
+    "核心": "must",
+    "常考": "common",
+    "一般": "common",
+}
+_PRIORITY_MAP = {"高": 1, "中": 2, "低": 3, "1": 1, "2": 2, "3": 3}
+_QUIZ_KIND_MAP = {
+    "single_choice": "single",
+    "choice": "single",
+    "单选": "single",
+    "单选题": "single",
+    "multiple_choice": "multiple",
+    "multi": "multiple",
+    "多选": "multiple",
+    "多选题": "multiple",
+    "bool": "boolean",
+    "judge": "boolean",
+    "true_false": "boolean",
+    "判断": "boolean",
+    "判断题": "boolean",
+    "blank": "fill",
+    "short_answer": "fill",
+    "填空": "fill",
+    "填空题": "fill",
+}
+
+
+def _clean_source_ids(val) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    seen = []
+    for item in val:
+        if isinstance(item, str):
+            text = item.strip()
+            if text and text not in seen:
+                seen.append(text)
+    return seen[:8]
+
+
+def _clean_citations(val) -> list[dict]:
+    if not isinstance(val, list):
+        return []
+    cleaned = []
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("material_id")
+        if isinstance(mid, bool):
+            continue
+        if isinstance(mid, int):
+            material_id = mid
+        elif isinstance(mid, str) and mid.strip().isdigit():
+            material_id = int(mid.strip())
+        else:
+            continue
+        quote = item.get("quote")
+        if material_id <= 0 or not isinstance(quote, str):
+            continue
+        entry = dict(item)
+        entry["material_id"] = material_id
+        entry["quote"] = quote[:2000]
+        cleaned.append(entry)
+    return cleaned
+
+
+def _norm_kp_key(text: str) -> str:
+    return re.sub(r"[\s()（）\[\]【】·\-—_,，、:：;；.。]+", "", text).lower()
+
+
+def _parse_nonneg_int(val):
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val) and val >= 0:
+        return int(round(val))
+    if isinstance(val, str):
+        try:
+            num = float(val.strip())
+            if math.isfinite(num) and num >= 0:
+                return int(round(num))
+        except ValueError:
+            pass
+    return val
+
+
+def _normalize_analysis_payload(data, exam_subject: str):
+    """宽容归一化大模型返回中的良性格式偏差；不伪造或掩盖真正缺失/非法的核心字段。"""
+    if not isinstance(data, dict):
+        return data
+    data = copy.deepcopy(data)
+    data["course"] = exam_subject
+
+    # 1. knowledge_points
+    kps = data.get("knowledge_points")
+    if isinstance(kps, list):
+        deduped = []
+        seen_names = set()
+        for kp in kps:
+            if not isinstance(kp, dict):
+                deduped.append(kp)
+                continue
+            name = kp.get("name")
+            if isinstance(name, str):
+                name = name.strip()
+                kp["name"] = name
+            imp = kp.get("importance")
+            if imp is None or (isinstance(imp, str) and not imp.strip()):
+                kp["importance"] = "medium"
+            elif isinstance(imp, str):
+                imp_clean = imp.strip().lower()
+                kp["importance"] = _IMPORTANCE_MAP.get(imp_clean, imp_clean)
+            weight = kp.get("weight")
+            if isinstance(weight, str) and weight.strip().endswith("%"):
+                try:
+                    wval = float(weight.strip()[:-1]) / 100.0
+                    if math.isfinite(wval) and 0 <= wval <= 1:
+                        kp["weight"] = wval
+                except ValueError:
+                    pass
+            kp["source_ids"] = _clean_source_ids(kp.get("source_ids"))
+            kp["citations"] = _clean_citations(kp.get("citations"))
+            if isinstance(name, str) and name:
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+            deduped.append(kp)
+        data["knowledge_points"] = deduped
+
+    # 2. exam_focus
+    focuses = data.get("exam_focus")
+    if isinstance(focuses, list):
+        for ef in focuses:
+            if not isinstance(ef, dict):
+                continue
+            lvl = ef.get("level")
+            if isinstance(lvl, str):
+                lvl_clean = lvl.strip().lower()
+                lvl_mapped = _LEVEL_MAP.get(lvl_clean, lvl_clean)
+                ef["level"] = lvl_mapped if lvl_mapped in {"must", "common"} else "common"
+            else:
+                ef["level"] = "common"
+            ef["frequency"] = _parse_nonneg_int(ef.get("frequency"))
+            ef["citations"] = _clean_citations(ef.get("citations"))
+
+    # 3. question_types
+    qts = data.get("question_types")
+    if isinstance(qts, list):
+        for qt in qts:
+            if not isinstance(qt, dict):
+                continue
+            qt["citations"] = _clean_citations(qt.get("citations"))
+            qt["count"] = _parse_nonneg_int(qt.get("count"))
+        total_count = sum(
+            max(0, qt.get("count", 0))
+            for qt in qts
+            if isinstance(qt, dict)
+            and isinstance(qt.get("count"), int)
+            and not isinstance(qt.get("count"), bool)
+        )
+        for qt in qts:
+            if not isinstance(qt, dict):
+                continue
+            cnt = qt.get("count")
+            cnt_valid = isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0
+            f = qt.get("frequency")
+            val = None
+            if f is None:
+                val = round(cnt / total_count, 2) if (total_count > 0 and cnt_valid) else 0.0
+            elif isinstance(f, str):
+                s = f.strip()
+                if s.endswith("%"):
+                    try:
+                        parsed = float(s[:-1]) / 100.0
+                        if math.isfinite(parsed):
+                            val = parsed
+                    except ValueError:
+                        pass
+                else:
+                    try:
+                        parsed = float(s)
+                        if math.isfinite(parsed):
+                            f = parsed
+                    except ValueError:
+                        pass
+            if val is None and isinstance(f, (int, float)) and not isinstance(f, bool) and math.isfinite(f):
+                if 0 <= f <= 1:
+                    val = float(f)
+                elif total_count > 0 and cnt_valid and abs(f - cnt) < 1e-6:
+                    val = round(cnt / total_count, 2)
+                elif 1 < f <= 100:
+                    val = round(f / 100.0, 4)
+                else:
+                    val = round(cnt / total_count, 2) if (total_count > 0 and cnt_valid) else 0.0
+            if val is not None:
+                qt["frequency"] = min(1.0, max(0.0, val))
+
+    # 4. review_plan
+    plans = data.get("review_plan")
+    if isinstance(plans, list):
+        kps_clean = data.get("knowledge_points") if isinstance(data.get("knowledge_points"), list) else []
+        kp_names = [
+            kp["name"]
+            for kp in kps_clean
+            if isinstance(kp, dict) and isinstance(kp.get("name"), str) and kp["name"].strip()
+        ]
+        kp_set = set(kp_names)
+        kp_norm_map = {_norm_kp_key(n): n for n in kp_names if _norm_kp_key(n)}
+        for item in plans:
+            if not isinstance(item, dict):
+                continue
+            day = item.get("day")
+            if isinstance(day, float) and not isinstance(day, bool) and day.is_integer():
+                day = int(day)
+                item["day"] = day
+            if "date" not in item or item["date"] is None:
+                if type(day) is int and 1 <= day <= 366:
+                    item["date"] = (beijing_day() + timedelta(days=day - 1)).isoformat()
+            mins = item.get("estimated_minutes")
+            if isinstance(mins, float) and not isinstance(mins, bool) and math.isfinite(mins) and mins > 0:
+                item["estimated_minutes"] = int(round(mins))
+            prio = item.get("priority")
+            if isinstance(prio, str):
+                mapped = _PRIORITY_MAP.get(prio.strip())
+                if mapped is not None:
+                    item["priority"] = mapped
+            elif isinstance(prio, float) and not isinstance(prio, bool) and prio in (1.0, 2.0, 3.0):
+                item["priority"] = int(prio)
+            item["source_ids"] = _clean_source_ids(item.get("source_ids"))
+            kp_ref = item.get("knowledge_point")
+            if isinstance(kp_ref, str):
+                kp_ref = kp_ref.strip()
+                item["knowledge_point"] = kp_ref
+                if kp_ref and kp_ref not in kp_set and kp_names:
+                    norm_ref = _norm_kp_key(kp_ref)
+                    if norm_ref and norm_ref in kp_norm_map:
+                        item["knowledge_point"] = kp_norm_map[norm_ref]
+                    else:
+                        matches = [n for n in kp_names if kp_ref in n or n in kp_ref]
+                        if matches:
+                            item["knowledge_point"] = max(matches, key=len)
+                        else:
+                            item["knowledge_point"] = ""
+
+    # 5. quiz
+    quiz = data.get("quiz")
+    if isinstance(quiz, list):
+        for q in quiz:
+            if not isinstance(q, dict):
+                continue
+            kind = q.get("kind")
+            if isinstance(kind, str):
+                kind_clean = kind.strip().lower()
+                kind = _QUIZ_KIND_MAP.get(kind_clean, kind_clean)
+                q["kind"] = kind
+            opts = q.get("options")
+            if opts is None:
+                opts = []
+                q["options"] = opts
+            elif isinstance(opts, list):
+                opts = [str(x).strip() for x in opts if x is not None and str(x).strip()]
+                q["options"] = opts
+            ans = q.get("answer")
+            if isinstance(ans, bool):
+                ans = "true" if ans else "false"
+            elif isinstance(ans, (int, float)) and math.isfinite(ans):
+                ans = str(int(ans) if isinstance(ans, float) and ans.is_integer() else ans)
+            elif isinstance(ans, list):
+                ans = ",".join(str(x).strip() for x in ans if x is not None and str(x).strip())
+            if q.get("kind") == "boolean" and isinstance(ans, str) and isinstance(opts, list) and opts:
+                letter = ans.strip().upper()
+                if len(letter) == 1 and "A" <= letter <= "Z":
+                    idx = ord(letter) - ord("A")
+                    if 0 <= idx < len(opts):
+                        opt_text = opts[idx].lower()
+                        if any(tok in opt_text for tok in ("正确", "对", "true", "√")):
+                            ans = "true"
+                        elif any(tok in opt_text for tok in ("错误", "错", "false", "×")):
+                            ans = "false"
+            q["answer"] = ans
+            if q.get("kind") in ("boolean", "fill"):
+                q["options"] = []
+            acc = q.get("accepted_answers")
+            if acc is None:
+                q["accepted_answers"] = []
+            elif isinstance(acc, str):
+                s = acc.strip()
+                q["accepted_answers"] = [s] if s else []
+            elif isinstance(acc, list):
+                q["accepted_answers"] = [str(x).strip() for x in acc if x is not None and str(x).strip()]
+            if q.get("analysis") is None:
+                q["analysis"] = ""
+            if q.get("knowledge_point") is None:
+                q["knowledge_point"] = ""
+
+    return data
 
 
 @router.post("/analyze", response_model=AnalysisOut, summary="第二次调用：画像 + 资料 -> 复习分析（并生成每日任务）")
@@ -374,7 +694,8 @@ def analyze(
         .order_by(Material.id)
         .all()
     )
-    materials_text = _build_materials_text(materials)
+    source_index = {}
+    materials_text = build_context(materials, PER_MATERIAL_LIMIT, TOTAL_MATERIALS_LIMIT, source_index=source_index)
     if not materials_text:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -404,22 +725,32 @@ def analyze(
     # 最多尝试两次（大模型偶尔返回格式不对）
     last_err = None
     result = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
             if settings.LLM_MOCK:
+                reserve_call()
                 data = prompts.mock_generate_analysis(exam.subject, planning_profile)
             else:
                 data = chat_json(
                     prompts.ANALYZE_SYSTEM_PROMPT,
                     prompts.build_analyze_user_prompt(context, materials_text),
                     timeout=settings.LLM_ANALYSIS_TIMEOUT_SECONDS,
+                    thinking=False,
                 )
+            data = _normalize_analysis_payload(data, exam.subject)
             candidate = GeneratedAnalysis.model_validate(data)
             prepare_questions([q.model_dump() for q in candidate.quiz])
             result = candidate
             break
         except (LLMError, ValidationError, ValueError) as e:
             last_err = e
+            if isinstance(e, ValidationError):
+                sanitized = [{'loc': '.'.join(map(str, err['loc'])), 'type': err['type']} for err in e.errors()[:10]]
+                logger.warning('analysis_validation_failed attempt=%s exam_id=%s errors=%s', attempt + 1, exam.id, sanitized)
+            elif isinstance(e, ValueError):
+                logger.warning('analysis_quiz_validation_failed attempt=%s exam_id=%s detail=%s', attempt + 1, exam.id, str(e)[:120])
+            else:
+                logger.warning('analysis_llm_failed attempt=%s exam_id=%s code=%s retryable=%s', attempt + 1, exam.id, e.code, e.retryable)
             if isinstance(e, LLMError) and e.code in ('output_truncated', 'stream_interrupted'):
                 break  # 截断或半截输出不自动重放，避免重复付费。
     if result is None:
@@ -434,7 +765,7 @@ def analyze(
     ensure_recommendation_basis(result)
     ensure_question_type_analysis(result)
     attach_references(result, materials)
-    attach_study_sources(result, materials)
+    attach_study_sources(result, materials, source_index=source_index)
 
     try:
         lock_schedule(db, user_id, auth_key=auth_key)
@@ -463,11 +794,12 @@ def analyze(
     )
 
 
-@router.get("/analyses/{exam_id}", response_model=AnalysisOut, summary="获取某科目最新一次分析结果")
+@router.get("/analyses/{exam_id}", response_model=Optional[AnalysisOut], summary="获取某科目最新一次分析结果")
 def latest_analysis(
     exam_id: int,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    allow_empty: bool = False,
 ):
     _get_own_exam(db, user, exam_id)
     analysis = (
@@ -477,6 +809,8 @@ def latest_analysis(
         .first()
     )
     if analysis is None:
+        if allow_empty:
+            return None
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="该科目还没有分析结果")
     try:
         result = AnalysisResult.model_validate(json.loads(analysis.result_json))
@@ -779,6 +1113,7 @@ def ask_qa(
 
     try:
         if settings.LLM_MOCK:
+            reserve_call()
             answer = prompts.mock_qa_answer(subject, question, materials_text)
         else:
             answer = retry_once(chat_text,

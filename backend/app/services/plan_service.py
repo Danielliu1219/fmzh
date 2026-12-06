@@ -103,7 +103,8 @@ def _replace_tasks(db, user_id, exam_id, analysis_id, plan_items, *, commit):
                     getattr(item, "detail", "")
                     + "\n"
                     + "\n".join(
-                        f"{a.label} {a.minutes}分钟：{a.detail}"
+                        # 实际任务可被扣除已完成分钟或跨日拆分，时长以任务本身为准。
+                        f"{a.label}：{a.detail}"
                         for a in getattr(item, "activities", [])
                     )
                 ).strip()[:2000],

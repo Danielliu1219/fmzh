@@ -75,6 +75,8 @@ def detail(material_id: int, unit_id: str = Query(max_length=160), recognize: bo
            progress_id: UUID | None = None,
            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     material = own_material(db, user, material_id)
+    if recognize and progress_id:
+        update_recognition_progress(user.id, progress_id, stage='checking', completed=0, total=0, page=None)
     unit = checked_unit(material, unit_id)
     if recognize:
         if progress_id:

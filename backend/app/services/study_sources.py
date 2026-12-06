@@ -120,20 +120,23 @@ def display_analysis(result, materials):
     return output
 
 
-def build_context(materials, per_material=6000, total_limit=30000, *, with_ids=False):
+def build_context(materials, per_material=6000, total_limit=30000, *, with_ids=False, source_index=None):
     """来源ID和正文同次输入分析；上下文截断不产生虚构可选题目。"""
     output, used, included = [], 0, set()
     for material in materials:
         local = 0
         chunks = []
         for unit in material_units(material):
-            header = f"\n【来源ID {unit['id']}｜{unit['label']}】\n"
+            source_id = unit['id'] if source_index is None else f'S{len(source_index) + 1}'
+            header = f"\n【来源ID {source_id}｜{unit['label']}】\n"
             remaining = min(per_material-local, total_limit-used) - len(header)
             if remaining < 80: break
             body = unit['text'][:remaining]
             chunk = header + body
             chunks.append(chunk); local += len(chunk); used += len(chunk)
             included.add(unit['id'])
+            if source_index is not None:
+                source_index[source_id] = (unit['id'], f"《{material.title}》 · {unit['label']}")
         if chunks:
             weight = material.weight
             output.append(f'【资料编号 {material.id}｜{material.title}】[{material.source_type}｜资料权重 {weight if weight is not None else "默认"}]' + ''.join(chunks))
@@ -165,12 +168,20 @@ def linked_units(item, units, materials):
     return [(u, 'keyword') for u in units if name and keyword_match(name, u['text'])]
 
 
-def attach_study_sources(result, materials):
+def attach_study_sources(result, materials, *, source_index=None):
     # 只接受同次输入中真正出现过的ID，不能关联被上下文裁剪掉的材料。
-    _, valid = build_context(materials, with_ids=True)
+    if source_index is None:
+        _, valid = build_context(materials, with_ids=True)
+        source_index = {sid: (sid, '') for sid in valid}
     for item in [*result.knowledge_points, *result.review_plan]:
         # 模型只选择可复核ID；局部匹配保持在读取端并显式标注，不能冒充模型确认。
-        item.source_ids = list(dict.fromkeys(s for s in item.source_ids if s in valid))[:8]
+        selected = [source_index[sid] for sid in dict.fromkeys(item.source_ids) if sid in source_index]
+        item.source_ids = [source_id for source_id, _ in selected]
+        labels = list(dict.fromkeys(label for _, label in selected if label))
+        if labels:
+            field = 'recommend_reason' if hasattr(item, 'recommend_reason') else 'detail'
+            text = getattr(item, field)
+            setattr(item, field, '；'.join(filter(None, (text, '、'.join(labels)))))
 
 
 def library(materials, result=None):
