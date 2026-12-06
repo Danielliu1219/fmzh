@@ -300,7 +300,7 @@
                 <div v-for="m in qaMessages" :key="m.id" class="qa-row" :class="m.role">
                   <div class="qa-bubble">
                     <div class="qa-role">{{ m.role === 'user' ? '我' : 'AI 助手' }}</div>
-                    <MarkdownContent v-if="m.role === 'assistant'" :content="m.content" />
+                    <MarkdownContent v-if="m.role === 'assistant'" :content="displayQaContent(m.content)" />
                     <div v-else class="qa-content">{{ m.content }}</div>
                     <p v-if="m.role === 'assistant'" class="hint">大模型生成，仅供参考，可能存在错误，不保证答案正确，请核对原题与教材。</p>
                   </div>
@@ -577,7 +577,7 @@
                   <span class="flash-count">{{ cardIndex + 1 }} / {{ cards.length }}</span>
                   <el-button size="small" @click="nextCard">下一张</el-button>
                   <el-button size="small" @click="shuffleCards">打乱顺序</el-button>
-                  <el-button link type="primary" @click="cardFlipped = !cardFlipped">
+                  <el-button size="small" type="primary" @click="cardFlipped = !cardFlipped">
                     翻面
                   </el-button>
                 </div>
@@ -740,12 +740,17 @@ const reviewSections = computed(() => [
   ...(study.value ? [{ id: 'mindmap', label: '思维导图' }] : []),
 ])
 let savedScrollTop = 0
+const displayQaContent = (text) => {
+  const raw = String(text || '').trimEnd()
+  if (!raw) return ''
+  // 去掉模型末尾重复生成的免责声明行，避免与固定 UI 提示叠出两条
+  const cleaned = raw.replace(/(?:\r?\n)+\s*(?:[（(]?(?:注[:：]?\s*)?)?(?:以上内容|本回答|大模型生成)[^\n]{0,80}(?:仅供参考|仅供复习参考)[^\n]*$/u, '').trimEnd()
+  return cleaned || raw
+}
+
 const sectionOffset = () => {
   const header = document.querySelector('.header')?.getBoundingClientRect().bottom || 0
-  const indexEl = document.querySelector('.analysis-index')
-  const indexHeight =
-    indexEl && getComputedStyle(indexEl).position === 'sticky' ? indexEl.offsetHeight || 0 : 0
-  return header + indexHeight + 24
+  return header + 24
 }
 const updateActiveSection = () => {
   const sections = [...(resultContentRef.value?.querySelectorAll('[data-review-section]') || [])]
@@ -1634,7 +1639,7 @@ onBeforeUnmount(() => {
 .analysis-index a > span { font: 12px var(--font-num); color: var(--ink-3); }
 .analysis-index a:hover, .analysis-index a.active { border-color: var(--coral); color: var(--coral-deep); background: var(--coral-soft); }
 .analysis-index a:focus-visible { outline: 2px solid var(--coral-deep); outline-offset: 2px; }
-[data-review-section] { scroll-margin-top: calc(var(--app-header-height, 76px) + 100px); }
+[data-review-section] { scroll-margin-top: calc(var(--app-header-height, 76px) + 24px); }
 .strategy-phases { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
 .strategy-phases article > span { color: var(--ink-2); font-size: 13px; }
 .strategy-phases strong { display: block; margin: 12px 0; font: 36px var(--font-num); font-variant-numeric: tabular-nums; color: var(--ink-1); }
