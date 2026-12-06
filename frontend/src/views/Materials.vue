@@ -26,7 +26,7 @@
       <div class="upload-toolbar">
         <el-button :disabled="uploading" @click="folderInput?.click()">选择文件夹</el-button>
         <input ref="folderInput" type="file" webkitdirectory multiple hidden @change="onFolderChange" />
-        <span>待上传 {{ uploadQueue.length }} 份 · {{ (queuedBytes / 1048576).toFixed(2) }} MB</span>
+        <span>待上传 {{ uploadQueue.length }} 份 · {{ formatFileSize(queuedBytes) }}</span>
         <el-button v-if="uploadQueue.length" link :disabled="uploading" @click="clearUploadQueue">清空暂存</el-button>
       </div>
       <ul v-if="uploadQueue.length" class="upload-queue" aria-label="待上传资料">
@@ -72,7 +72,7 @@
         </el-button>
       </div>
       <div v-if="postUploadCta" class="post-upload-cta" role="status">
-        <span>已上传 {{ postUploadCta.count }} 份资料{{ postUploadCta.examSubject ? `（${postUploadCta.examSubject}）` : '' }}，后台解析中。</span>
+        <span>已上传 {{ postUploadCta.count }} 份资料{{ postUploadCta.examSubject ? `（${postUploadCta.examSubject}）` : '' }}，{{ postUploadStatusText }}</span>
         <div class="post-upload-cta-actions">
           <el-button type="primary" size="small" @click="goToAnalysis">
             前往 AI 复习分析 ↗
@@ -80,7 +80,7 @@
           <el-button link size="small" @click="postUploadCta = null">关闭</el-button>
         </div>
       </div>
-      <p v-if="storageInfo" class="upload-weight-hint">资料容量 {{ (storageInfo.used_bytes/1048576).toFixed(2) }} / {{ (storageInfo.limit_bytes/1048576).toFixed(0) }} MB · 剩余 {{ (storageInfo.remaining_bytes/1048576).toFixed(2) }} MB</p>
+      <p v-if="storageInfo" class="upload-weight-hint">资料容量 {{ formatFileSize(storageInfo.used_bytes) }} / {{ (storageInfo.limit_bytes/1048576).toFixed(0) }} MB · 剩余 {{ (storageInfo.remaining_bytes/1048576).toFixed(2) }} MB</p>
       <div v-if="suggestingSource" class="source-suggest">正在识别资料来源…</div>
       <div v-else-if="sourceSuggestion" class="source-suggest">
         <span>
@@ -514,7 +514,22 @@ const sourceSuggestion = ref(null)
 const suggestingSource = ref(false)
 const sourceTouched = ref(false) // 学生是否手动改过来源类型
 const examTouched = ref(false)
+const formatFileSize = (bytes) => {
+  const n = Number(bytes || 0)
+  if (!n) return '0 KB'
+  if (n < 1048576) return `${Math.max(0.1, n / 1024).toFixed(1)} KB`
+  return `${(n / 1048576).toFixed(2)} MB`
+}
 const postUploadCta = ref(null)
+const postUploadStatusText = computed(() => {
+  const ids = postUploadCta.value?.ids || []
+  if (!ids.length) return '后台解析中。'
+  const matched = materials.value.filter(row => ids.includes(row.id))
+  if (!matched.length) return '后台解析中。'
+  if (matched.some(row => row.parse_status === 'pending')) return '后台解析中。'
+  if (matched.some(row => row.parse_status === 'failed')) return '部分解析失败，可在下方查看原因并重试。'
+  return '解析已完成，可直接前往分析。'
+})
 const libraryOpen = ref([])
 let libraryInitialized = false
 const goToAnalysis = () => {
@@ -831,6 +846,7 @@ const onUpload = async () => {
       const uploadedExamId = form.exam_id || result.succeeded[0]?.exam_id || null
       postUploadCta.value = {
         count: result.succeeded.length,
+        ids: result.succeeded.map(item => item.id),
         examId: uploadedExamId,
         examSubject: uploadedExamId ? examName(uploadedExamId) : '',
       }
